@@ -21,8 +21,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *
  * <p>Vanilla walks its ticking chunks once, and for each one increments
  * inhabited time, offers it to the mob spawner, and random-ticks it. Only the
- * last of those is safe to run across threads -- the spawner's caps are a
- * running total over the whole level -- so the wrapper below files the chunk
+ * last of those can be split by cells -- the spawner's caps are a running total
+ * over the whole level, so it is split another way ({@link SpawnLoopMixin}) --
+ * and the wrapper below files the chunk
  * instead of ticking it, the loop finishes doing everything else serially, and
  * the phase runs just before the loop's results are broadcast.
  *

@@ -1,7 +1,7 @@
 package com.theproknightgamer.skein.core;
 
 /**
- * The four half-offset grids everything parallel in Skein is split by.
+ * The offset grids everything parallel in Skein is split by.
  *
  * <p>Lay one square grid over the world and the safe interior of a cell -- the
  * part at least {@code margin} from every edge -- is only {@code (R - 2m)^2} out
@@ -22,6 +22,19 @@ package com.theproknightgamer.skein.core;
  * being split is one. An entity is a point; a chunk being random-ticked is a
  * 16-block span, and has to be interior along its whole width or a block edited
  * at its border reaches into the next cell.
+ *
+ * <h2>Three offsets</h2>
+ *
+ * <p>The same holds with three offsets per axis, a third of a cell apart, and
+ * nine passes: a cell's interior then only has to cover a third of it, so a
+ * cell three margins across is enough for a point, and its interior -- what one
+ * cell of one pass holds -- is a margin square instead of two margins square. Two
+ * cells of one pass are still neighbours on one offset's grid, their interiors
+ * still two margins apart, so nothing in one reaches the other: the guarantee is
+ * the margin's, and the cell size only decides how much of the plane each pass
+ * covers. What it buys is a quarter of the work per cell, for a level whose
+ * busiest cell is longer than its pass would take spread over the pool; see
+ * {@link #fine}.
  */
 public final class Grid {
 
@@ -30,12 +43,49 @@ public final class Grid {
 
     private final int regionBlocks;
     private final int margin;
-    private final int half;
+    /** Offsets per axis, two or three, and the distance between neighbouring ones. */
+    private final int offsets;
+    private final int step;
+    /**
+     * The widest footprint the wide grid admits: what the configured two-offset
+     * grid could hold somewhere, for a finer grid made from it too.
+     */
+    private final double wideAdmit;
 
     public Grid(int regionBlocks, int margin) {
+        this(regionBlocks, margin, 2, regionBlocks - 2.0 * margin);
+    }
+
+    public Grid(int regionBlocks, int margin, int offsets) {
+        this(regionBlocks, margin, offsets, regionBlocks - 2.0 * margin);
+    }
+
+    private Grid(int regionBlocks, int margin, int offsets, double wideAdmit) {
+        if (offsets < 2 || offsets > 3) {
+            throw new IllegalArgumentException("offsets " + offsets);
+        }
         this.regionBlocks = regionBlocks;
         this.margin = margin;
-        this.half = regionBlocks / 2;
+        this.offsets = offsets;
+        this.step = regionBlocks / offsets;
+        this.wideAdmit = wideAdmit;
+    }
+
+    /**
+     * The three-offset grid for a level too busy for this one, or null when it
+     * would not be finer: cells three margins across, in whole multiples of 48
+     * blocks so every offset falls on a chunk border, admitting to the wide grid
+     * what this grid would.
+     */
+    public static Grid fine(Grid base) {
+        if (base.offsets != 2) {
+            return null;
+        }
+        int blocks = 48 * (int) Math.ceil(3.0 * base.margin / 48.0);
+        if (blocks >= base.regionBlocks) {
+            return null;
+        }
+        return new Grid(blocks, base.margin, 3, base.wideAdmit);
     }
 
     public int regionBlocks() {
@@ -46,38 +96,49 @@ public final class Grid {
         return this.margin;
     }
 
+    public int offsets() {
+        return this.offsets;
+    }
+
+    /** Passes this grid splits a pile into: one per pair of offsets. */
+    public int passes() {
+        return this.offsets * this.offsets;
+    }
+
+    double wideAdmit() {
+        return this.wideAdmit;
+    }
+
     /**
-     * Which of the two offsets along one axis -- 0 or half a cell -- the span
-     * {@code [min, max]} sits safely inside, or -1 if neither.
+     * Which of the offsets along one axis the span {@code [min, max]} sits safely
+     * inside, or -1 if none.
      */
     public int axis(double min, double max) {
         long location = locate(min, max);
-        return location == NO_CELL ? -1 : (int) (location & 1);
+        return location == NO_CELL ? -1 : (int) (location & 3);
     }
 
-    /** Cell index in the high bits and offset in bit zero, computed together. */
+    /** Cell index in the high bits and offset in the low two, computed together; the first offset that holds it. */
     long locate(double min, double max) {
-        double cell = Math.floor(min / this.regionBlocks);
-        double start = cell * this.regionBlocks;
-        if (min - start >= this.margin && start + this.regionBlocks - max >= this.margin) {
-            return (long) (int) cell << 1;
-        }
-        double shifted = min - this.half;
-        cell = Math.floor(shifted / this.regionBlocks);
-        start = cell * this.regionBlocks;
-        if (shifted - start >= this.margin && start + this.regionBlocks - (max - this.half) >= this.margin) {
-            return (long) (int) cell << 1 | 1;
+        for (int offset = 0; offset < this.offsets; offset++) {
+            double shift = offset * this.step;
+            double shifted = min - shift;
+            double cell = Math.floor(shifted / this.regionBlocks);
+            double start = cell * this.regionBlocks;
+            if (shifted - start >= this.margin && start + this.regionBlocks - (max - shift) >= this.margin) {
+                return (long) (int) cell << 2 | offset;
+            }
         }
         return NO_CELL;
     }
 
     /** The cell index along one axis, for a span already known to be interior. */
     public int cell(double min, int axis) {
-        return (int) Math.floor((min - axis * this.half) / this.regionBlocks);
+        return (int) Math.floor((min - axis * this.step) / this.regionBlocks);
     }
 
     /** The pass a span belongs to, from its two axis results. */
-    public static int pass(int axisX, int axisZ) {
-        return axisX | axisZ << 1;
+    public int pass(int axisX, int axisZ) {
+        return axisX + axisZ * this.offsets;
     }
 }

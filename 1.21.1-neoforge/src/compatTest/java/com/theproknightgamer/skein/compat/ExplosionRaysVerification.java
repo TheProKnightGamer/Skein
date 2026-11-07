@@ -196,10 +196,10 @@ final class ExplosionRaysVerification {
         // Both sources an explosion draws from must take the bulk path, or
         // these trials would only compare vanilla with itself.
         check(BulkRandom.reproduces(), "bulk random draws failed their self-test");
-        // SuperChunk gives each level a checked subclass, which BulkRandom
-        // leaves to its own draws; the trials then compare that path instead.
+        // SuperChunk gives each level a checked subclass, and C2ME a source of
+        // its own, which BulkRandom leaves to their own draws; the trials then
+        // compare that path instead.
         RandomSource own = ((SkeinRandom) level.random).current();
-        check(own instanceof LegacyRandomSource, "the level's own source is not a LegacyRandomSource");
         if (own.getClass() != LegacyRandomSource.class) {
             Skein.LOGGER.info("Explosion finalize trials: the level's source is {}, so its draws are taken one "
                     + "at a time; workers still take the bulk path", own.getClass().getName());

@@ -30,7 +30,7 @@ BENCH = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH))
 
 import scenarios  # noqa: E402
-from leg import SKEIN_CONFIG, HEAP_MAX, JVM_FLAGS, WARMUP_S, SAMPLES, INTERVAL_S, mem_available_gb, rel  # noqa: E402
+from leg import SKEIN_THREADS, skein_config, HEAP_MAX, JVM_FLAGS, WARMUP_S, SAMPLES, INTERVAL_S, mem_available_gb, rel  # noqa: E402
 from targets import TARGETS, java_for  # noqa: E402
 
 MIN_FREE_GB = 12.0
@@ -196,7 +196,7 @@ def main() -> int:
     meta = {
         "run_id": run_id, "target": t.name, "mc": t.mc, "loader": t.loader, "loader_build": t.build,
         "java": java_version(t.java), "jar": rel(source_jar), "jar_sha256": sha, "scenarios": scen, "reps": args.reps,
-        "skein_config": SKEIN_CONFIG, "heap": HEAP_MAX, "jvm_flags": JVM_FLAGS,
+        "skein_config": skein_config(SKEIN_THREADS), "heap": HEAP_MAX, "jvm_flags": JVM_FLAGS,
         "warmup_s": args.warmup or WARMUP_S, "samples": args.samples or SAMPLES, "interval_s": INTERVAL_S,
         "tps_command": t.tps_command, "cpu": platform.processor() or platform.machine(), "cpus": os.cpu_count(),
     }

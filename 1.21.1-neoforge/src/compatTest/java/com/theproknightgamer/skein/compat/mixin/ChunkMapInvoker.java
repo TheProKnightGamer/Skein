@@ -14,4 +14,10 @@ public interface ChunkMapInvoker {
 
     @Accessor("entityMap")
     Int2ObjectMap<?> skeinTest$entityMap();
+
+    @Invoker("saveChunkIfNeeded")
+    boolean skeinTest$saveChunkIfNeeded(ChunkHolder holder);
+
+    @Accessor("chunkSaveCooldowns")
+    it.unimi.dsi.fastutil.longs.Long2LongMap skeinTest$chunkSaveCooldowns();
 }

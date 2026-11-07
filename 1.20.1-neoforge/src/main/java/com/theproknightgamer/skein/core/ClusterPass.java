@@ -12,6 +12,7 @@ import net.minecraft.ReportedException;
 import net.minecraft.Util;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.phys.AABB;
@@ -354,6 +355,10 @@ public final class ClusterPass {
         double base = SkeinConfig.Live.clusterRadius(entity.getType());
         if (base <= 0.0 || !mayMerge(entity)) {
             return Math.max(0.0, base);
+        }
+        if (entity instanceof ItemEntity) {
+            // Another mod can grow the box an item merges in; see ItemMerging.
+            base = Math.max(base, ItemMerging.reach(entity));
         }
         return base + 2.0 * entity.getDeltaMovement().length() + 0.1;
     }

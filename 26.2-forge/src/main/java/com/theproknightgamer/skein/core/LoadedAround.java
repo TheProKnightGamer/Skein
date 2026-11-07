@@ -36,6 +36,8 @@ final class LoadedAround {
     private static final class Answers {
         ServerLevel level;
         int margin;
+        /** The {@link #GENERATION} these answers were collected in. */
+        long generation;
         /** By centre chunk: 1 = every chunk within the margin is FULL, 2 = not. */
         final Long2ByteOpenHashMap byChunk = new Long2ByteOpenHashMap();
         /** By chunk {@code (x, z)}: 1 = every chunk from {@code x - margin} to {@code x + margin} in row z is FULL. */
@@ -46,11 +48,23 @@ final class LoadedAround {
 
     private static final ThreadLocal<Answers> ANSWERS = ThreadLocal.withInitial(Answers::new);
 
+    /**
+     * Bumped by every {@link #begin}. Answers are kept per thread, and since
+     * entities are filed on the pool too, a worker's answers from an earlier
+     * phase -- an earlier tick, with chunks loaded and unloaded since -- must
+     * not be taken for this one's.
+     */
+    private static final java.util.concurrent.atomic.AtomicLong GENERATION = new java.util.concurrent.atomic.AtomicLong();
+
     /** Starts a filing pass for {@code level}; earlier answers are for another pass. */
     static void begin(ServerLevel level) {
-        Answers answers = ANSWERS.get();
+        reset(ANSWERS.get(), level, SkeinConfig.Live.loadedMarginChunks, GENERATION.incrementAndGet());
+    }
+
+    private static void reset(Answers answers, ServerLevel level, int margin, long generation) {
         answers.level = level;
-        answers.margin = SkeinConfig.Live.loadedMarginChunks;
+        answers.margin = margin;
+        answers.generation = generation;
         answers.byChunk.clear();
         answers.rows.clear();
         answers.full.clear();
@@ -147,8 +161,9 @@ final class LoadedAround {
             return true;
         }
         Answers answers = ANSWERS.get();
-        if (answers.level != level || answers.margin != margin) {
-            begin(level);
+        long generation = GENERATION.get();
+        if (answers.level != level || answers.margin != margin || answers.generation != generation) {
+            reset(answers, level, margin, generation);
         }
         ChunkPos centre = entity.chunkPosition();
         long key = centre.pack();

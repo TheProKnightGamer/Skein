@@ -34,8 +34,20 @@ nice -n 10 python3 bench/leg.py --target 1.21.1-neoforge --scenario entities \
 python3 bench/ab.py --target 1.21.1-neoforge --old <old.jar> --new <new.jar> \
     --scenarios entities,mixed,quiet --reps 3 --max-load 12 --out bench/work/ab-<name>
 
-# where a leg's time went (from leg.py --jfr): top methods per thread group
-python3 bench/jfrsum.py leg.jfr --java <jdk>/bin/java [--match skein]
+# one Skein build against vanilla and another mod: --rival runs config A plus that jar each
+# repetition (--rival-config files go in config/), --skip-old drops the --old legs
+python3 bench/ab.py --target 26.2-neoforge --old <jar> --new <jar> --skip-old --vanilla \
+    --rival <async.jar> --rival-name Async --rival-config bench/rivals/async/async.toml \
+    --scenarios entities,mixed,quiet,idle --reps 3 --max-load 14 --out bench/work/vs-async-26.2
+
+# a small host: every leg's server on four CPUs only (taskset), at Skein's own default thread count
+# (one fewer than the CPUs it may use) instead of the bench's 8; both pass through to leg.py
+python3 bench/ab.py --target 1.21.1-neoforge --old <jar> --new <jar> --vanilla --cpus 12-15 \
+    --skein-threads 0 --scenarios idle,quiet --reps 3 --max-load 20 --out bench/work/ab-<name>-4cpu
+
+# where a leg's time went (from leg.py --jfr): top methods per thread group; --under splits the
+# time inside a frame by the method it called next. A short tick needs --jfr-period-ms 1 on the leg.
+python3 bench/jfrsum.py leg.jfr --java <jdk>/bin/java [--match skein] [--under "ServerLevel.tick("]
 
 # a TNT cannon's payload build (Orbital Skybender save), real time or stepped for an exact end state
 python3 bench/osc.py --world "<save folder>" --n 50 --jar <jar> --seconds 560 --out bench/work/osc/run
@@ -44,6 +56,10 @@ python3 bench/osc.py --world "<save folder>" --n 20 --jar <jar> --step 1997 --du
 # the same with another mod installed in both configs (repeatable), e.g. SpeeDeeEntity
 python3 bench/leg.py --target 1.20.1-forge --scenario mixed --config B --jar <jar> \
     --extra-mod <speedeeentity.jar> --out leg.json
+
+# another mod's config file in config/ in both configs (repeatable), e.g. its thread count
+python3 bench/leg.py --target 26.2-neoforge --scenario entities --config A --extra-mod <async.jar> \
+    --extra-config bench/rivals/async/async.toml --out leg.json
 
 # a mod a vanilla client would need (Canary, Neruina, ...) keeps the bots out; check that Skein
 # starts beside it, which hooks applied and what the log says, with no players
@@ -105,6 +121,9 @@ of a player, so every version ticks the same chunks.
 | `random` | `randomTickSpeed 80` over 32x32 chunks (40x40 force-loaded) of moist farmland, water every 9 blocks. Steady state: each tick scans 9x2x9 for water and nothing ever changes | none needed |
 | `mixed` | all three (farm 32x32, pens and rings 24x24, 40x40 force-loaded), plus 480 animals on a walled platform in the nether (8x8 chunks, 16x16 force-loaded), so two levels are busy | both entity counts, item total |
 | `quiet` | the regression guard: no force-loading, `randomTickSpeed 3`, and around each player 10 animals, 3 hopper rings and a 16x16 farm | counts and items |
+| `idle` | a small server where almost nothing happens: two players 512 blocks apart at vanilla's default view and simulation distance (10, not the bench's 4), `randomTickSpeed 3`, and around each one 10 animals, one hopper ring and a 16x16 farm | counts and items |
+| `spawning` | the first scenario on generated terrain (seed `skein-bench`, structures on) rather than the superflat world: nine players 256 blocks apart at the default distance of 10, mob spawning on, nothing built. Each tick runs the mob census and the spawner over every chunk near a player | none: what spawned is random. The mobs counted afterwards, by category, are recorded to compare |
+| `survival` | a small survival server: two players 512 blocks apart on the same generated terrain at the default distance of 10, mob spawning on, nothing built. What the spawner costs on a quiet server, and what the threads around it cost | as `spawning` |
 
 Every busy area has a ring of at least 4 loaded, empty chunks around it, as a farm inside a player's
 view would. Without the ring, the outer 3 chunks fall inside Skein's `entities.loadedMarginChunks` and are
@@ -112,13 +131,15 @@ pinned serial. That was measured at 346 of 1476 entities: an artefact of force-l
 workload.
 
 Gamerules for every scenario: mob spawning, daylight, weather, phantoms, patrols, traders, wardens and
-fire spread are off, and mob griefing is off, so nothing tramples the farmland. Time is fixed at noon.
-Difficulty is easy.
+fire spread are off, and mob griefing is off, so nothing tramples the farmland. `spawning` turns mob
+spawning back on and leaves the rest off. Time is fixed at noon, so on `spawning` monsters spawn in the
+dark underground and the attempts on the lit surface fail. The players stand at y=0, where caves and
+surface are both within range. Difficulty is easy.
 
 ## Method
 
 - **One leg** (`leg.py`) is one server start: reset the world, config and mods, start the server,
-  log in the 9 players, build the scenario, warm up 60 s, then take 12 samples of the loader's mean
+  log in the players (9, or 2 for `idle`), build the scenario, warm up 60 s, then take 12 samples of the loader's mean
   tick time 5 s apart. Then it checks correctness, captures `/skein status` (for B), and stops the server
   cleanly. It falls back to SIGKILL of its own process group only after 120 s. A leg takes about
   3-4 minutes and has a hard 14-minute cap.
@@ -134,6 +155,11 @@ Difficulty is easy.
 - **Recorded per leg**: every sample (overall and per dimension), the median, load averages before
   and after, `MemAvailable`, every other JVM on the box (pid, RSS, what it is), log error and
   `Can't keep up` counts, `/skein status`, and the SHA-256 of the jar.
+- **CPU per tick**: over the sampled window, every server thread's user and system time from
+  `/proc/<pid>/task`, per tick at 20 TPS, by group (`server`, `skein_workers`, `gc`, `jit`, `io`,
+  `worker_main`, `other`) and in total. On a quiet server the tick time is far inside its budget and
+  the CPU is what a host pays for, so `ab.py` reports both. A thread that exits during the window is
+  left out rather than counted negative.
 - **Reported**: per scenario, the median of the per-leg medians for A and for B, speedup = A/B, and the
   spread (max-min over median) of the per-leg medians.
 
@@ -147,6 +173,8 @@ bench/scenarios.py    scenario builders and checks
 bench/leg.py          one measurement leg
 bench/run.py          provisioning + the interleaved matrix + summary
 bench/compare.py      acceptance check against the baseline
+bench/ab.py           two builds (and vanilla, and a rival mod) interleaved, per-pair ratios
+bench/rivals/         config files for rival mods' legs, at matched thread counts
 bench/results/        summaries (.json + .md), the only output meant to be shared
 bench/servers/  bench/cache/  bench/work/     installed servers, installers, per-leg scratch (not shared)
 ```

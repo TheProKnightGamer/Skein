@@ -71,7 +71,7 @@ public final class CollisionQueries {
                 return true;
             } catch (NoSuchMethodException absent) {
                 // keep looking up
-            } catch (LinkageError | TypeNotPresentException | SecurityException unreadable) {
+            } catch (LinkageError | RuntimeException unreadable) {
                 return true;
             }
         }

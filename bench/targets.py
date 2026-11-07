@@ -95,13 +95,13 @@ _OLD_RULES = {
     "spawning": "doMobSpawning", "daylight": "doDaylightCycle", "weather": "doWeatherCycle",
     "griefing": "mobGriefing", "insomnia": "doInsomnia", "patrols": "doPatrolSpawning",
     "traders": "doTraderSpawning", "wardens": "doWardenSpawning", "fire": "doFireTick",
-    "block_limit": "commandModificationBlockLimit",
+    "block_limit": "commandModificationBlockLimit", "command_output": "commandBlockOutput",
 }
 _NEW_RULES = {
     "spawning": "spawn_mobs", "daylight": "advance_time", "weather": "advance_weather",
     "griefing": "mob_griefing", "insomnia": "spawn_phantoms", "patrols": "spawn_patrols",
     "traders": "spawn_wandering_traders", "wardens": "spawn_wardens", "fire": "fire_spread_radius_around_player",
-    "block_limit": "max_block_modifications",
+    "block_limit": "max_block_modifications", "command_output": "command_block_output",
 }
 # Value used for each logical rule (the fire rule became an integer radius in 1.21.11).
 RULE_VALUES_OLD = {"spawning": "false", "daylight": "false", "weather": "false", "griefing": "false",

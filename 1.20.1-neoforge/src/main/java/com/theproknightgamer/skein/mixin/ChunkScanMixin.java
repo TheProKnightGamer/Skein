@@ -30,11 +30,23 @@ public abstract class ChunkScanMixin {
 
     @Shadow @Final ServerLevel level;
 
-    /** This tick's holders in the order the walk visits them, and each one's ticking chunk. */
+    /**
+     * This tick's holders in the order the walk visits them, and each one's
+     * ticking chunk. The holders are the chunk map's own array ({@link
+     * ChunkScan.Visible}) or, while that is not known to be what the walk
+     * iterates, {@link #skein$ownHolders}.
+     */
     @Unique private ChunkHolder[] skein$scanHolders = new ChunkHolder[0];
+    @Unique private ChunkHolder[] skein$ownHolders = new ChunkHolder[0];
     @Unique private LevelChunk[] skein$scanChunks = new LevelChunk[0];
     /** How many of the arrays' entries this tick filled, to be cleared when it ends. */
     @Unique private int skein$scanFilled;
+    /** The visible map last compared with the walk's own holders, and whether they matched. */
+    @Unique private Object skein$checkedSource;
+    @Unique private boolean skein$walkIsVisible;
+    /** Comparisons made; after {@link #SKEIN$CHECKS} that all matched, the walk is taken to be the map. */
+    @Unique private int skein$walkChecks;
+    @Unique private static final int SKEIN$CHECKS = 8;
     /** Holders whose answers the walk may take from the arrays, or -1 to ask live. */
     @Unique private int skein$scanSize = -1;
     @Unique private int skein$scanNext;
@@ -43,22 +55,50 @@ public abstract class ChunkScanMixin {
      * Hands the walk a snapshot of the holders, so that the first holder's
      * question can answer all of them at once. Nothing the walk does changes
      * which holders there are.
+     *
+     * <p>Vanilla's walk is over the visible map, and the chunk map keeps that
+     * as an array until the map is replaced, so the snapshot is usually
+     * already made. The walk's own holders are still taken, and compared with
+     * the array, for the first few maps: another mod may have changed what
+     * {@code getChunks} returns, and then the walk keeps its own snapshot.
      */
     @WrapOperation(method = "tickChunks", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ChunkMap;getChunks()Ljava/lang/Iterable;"))
     private Iterable<ChunkHolder> skein$snapshotHolders(ChunkMap chunkMap, Operation<Iterable<ChunkHolder>> original) {
-        Iterable<ChunkHolder> holders = original.call(chunkMap);
         this.skein$scanSize = -1;
         if (!ChunkScan.eligible() || DimensionTicker.isQuarantined(this.level)) {
-            return holders;
-        }
-        ChunkHolder[] snapshot = this.skein$scanHolders;
-        int size = 0;
-        for (ChunkHolder holder : holders) {
-            if (size == snapshot.length) {
-                snapshot = Arrays.copyOf(snapshot, Math.max(1024, size * 2));
+            if (chunkMap instanceof ChunkScan.Visible kept) {
+                kept.skein$forgetVisible();
             }
-            snapshot[size++] = holder;
+            return original.call(chunkMap);
+        }
+        ChunkScan.Visible visible = (ChunkScan.Visible) chunkMap;
+        Object source = visible.skein$visibleSource();
+        ChunkHolder[] snapshot;
+        int size;
+        if (this.skein$walkIsVisible && (source == this.skein$checkedSource || this.skein$walkChecks >= SKEIN$CHECKS)) {
+            snapshot = visible.skein$visibleHolders();
+            size = visible.skein$visibleCount();
+        } else {
+            snapshot = this.skein$ownHolders;
+            size = 0;
+            for (ChunkHolder holder : original.call(chunkMap)) {
+                if (size == snapshot.length) {
+                    snapshot = Arrays.copyOf(snapshot, Math.max(1024, size * 2));
+                }
+                snapshot[size++] = holder;
+            }
+            this.skein$ownHolders = snapshot;
+            if (source != this.skein$checkedSource && this.skein$walkChecks < SKEIN$CHECKS) {
+                boolean same = size == visible.skein$visibleCount()
+                        && Arrays.equals(snapshot, 0, size, visible.skein$visibleHolders(), 0, size);
+                // One that differs settles it for good: whatever replaced the walk keeps it.
+                this.skein$walkIsVisible = same;
+                this.skein$walkChecks = same ? this.skein$walkChecks + 1 : SKEIN$CHECKS;
+                // Not kept once the checks are over: a map long since replaced
+                // holds holders, and their chunks, that have been unloaded.
+                this.skein$checkedSource = this.skein$walkChecks < SKEIN$CHECKS ? source : null;
+            }
         }
         this.skein$scanHolders = snapshot;
         if (this.skein$scanChunks.length < snapshot.length) {
@@ -116,8 +156,11 @@ public abstract class ChunkScanMixin {
 
     @Inject(method = "tickChunks", at = @At("RETURN"))
     private void skein$releaseScan(CallbackInfo ci) {
-        // The arrays are kept for the next tick, not the chunks in them.
-        Arrays.fill(this.skein$scanHolders, 0, this.skein$scanFilled, null);
+        // The arrays are kept for the next tick, not the chunks in them. The
+        // chunk map's own array is its business.
+        if (this.skein$scanHolders == this.skein$ownHolders) {
+            Arrays.fill(this.skein$ownHolders, 0, this.skein$scanFilled, null);
+        }
         Arrays.fill(this.skein$scanChunks, 0, this.skein$scanFilled, null);
         this.skein$scanFilled = 0;
         this.skein$scanSize = -1;

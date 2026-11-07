@@ -3,6 +3,7 @@ package com.theproknightgamer.skein.compat;
 import com.theproknightgamer.skein.Skein;
 import com.theproknightgamer.skein.SkeinConfig;
 import com.theproknightgamer.skein.core.DimensionTicker;
+import com.theproknightgamer.skein.core.EntityTicker;
 import com.theproknightgamer.skein.core.DeferredBuffer;
 import com.theproknightgamer.skein.core.SpeeDeeCompat;
 import com.theproknightgamer.skein.core.TickContext;
@@ -51,9 +52,12 @@ public final class SpeedeeVerification {
     private static int warmup;
     private static int[] firstTick;
     private static long parallelTicks;
+    private static int inTurnTicks;
+    private static long fineGridBefore;
     private static long gridTicks;
     private static long clusterTicks;
     private static boolean indexed;
+    private static boolean speedee;
 
     public SpeedeeVerification() {
         if (Boolean.getBoolean("skein.test.stab")) {
@@ -92,6 +96,10 @@ public final class SpeedeeVerification {
             new AlternateCurrentVerification();
             return;
         }
+        if (Boolean.getBoolean("skein.test.createWorldgen")) {
+            new CreateWorldgenVerification();
+            return;
+        }
         NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class, SpeedeeVerification::start);
         NeoForge.EVENT_BUS.addListener(ServerTickEvent.Pre.class, SpeedeeVerification::beforeTick);
         NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class, SpeedeeVerification::afterTick);
@@ -106,6 +114,8 @@ public final class SpeedeeVerification {
         try {
             MinecraftServer server = event.getServer();
             ServerLevel level = server.overworld();
+            boolean mods = Boolean.getBoolean("skein.test.mods");
+            if (mods && ModsVerification.standingDown(server)) return;
             ChunkCacheVerification.run(level);
             CollisionVerification.run(level);
             // Landing hooks that only bounce (slime, beds) are not parked; only a block that
@@ -123,8 +133,10 @@ public final class SpeedeeVerification {
             LookupVerification.run(level);
             GovernorVerification.run(level);
             ChunkScanVerification.start(level);
+            FilingVerification.start();
             TrackingVerification.start(server, level);
-            if (Boolean.getBoolean("skein.test.superchunk")) SuperChunkVerification.start(server);
+            if (Boolean.getBoolean("skein.test.superchunk") || mods) SuperChunkVerification.start(server, !mods);
+            if (mods) ModsVerification.start(server);
             if (Boolean.getBoolean("skein.test.orbital")) {
                 check(SkeinConfig.Live.useAllCpuThreads, "all-CPU config did not load");
                 int expected = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
@@ -132,27 +144,37 @@ public final class SpeedeeVerification {
                 Skein.LOGGER.info("All-CPU config verified: {} processors, {} workers, configured manual count {}",
                         Runtime.getRuntime().availableProcessors(), Skein.pool().size(), SkeinConfig.Live.threadCount);
             }
-            if (!ModList.get().isLoaded("speedeeentity")) {
+            speedee = ModList.get().isLoaded("speedeeentity");
+            if (!speedee) {
                 check(!((Object) level instanceof SpeeDeeCompat.LevelAccess), "optional mixin loaded without SpeeDeeEntity");
-                finish(server, "optional mod absent");
-                return;
-            }
-            collide = Class.forName(OFEM + "OFEMUtil").getMethod("collide", Entity.class, Vec3.class);
-            mapField = Class.forName(OFEM + "TickCache").getField("map");
-            level.getChunk(0, 0);
-            level.setChunkForced(0, 0, true);
-            List<Entity> leftovers = new ArrayList<>();
-            level.getAllEntities().forEach(e -> { if (e.getTags().contains("skein_speedee_fixture")) leftovers.add(e); });
-            leftovers.forEach(Entity::discard);
-            cacheOwnership(level, server.getLevel(Level.NETHER));
-            blockChanges(level);
-            moveMemos(level);
-            try {
-                Class.forName(OFEM + "EntityColliders");
-                indexed = true;
-                entityIndex(level);
-            } catch (ClassNotFoundException legacy) {
-                indexed = false;
+                if (!mods) {
+                    finish(server, "optional mod absent");
+                    return;
+                }
+            } else {
+                // Builds since 2026-10-18 take the box to collide with as well.
+                try {
+                    collide = Class.forName(OFEM + "OFEMUtil").getMethod("collide", Entity.class,
+                            net.minecraft.world.phys.AABB.class, Vec3.class);
+                } catch (NoSuchMethodException older) {
+                    collide = Class.forName(OFEM + "OFEMUtil").getMethod("collide", Entity.class, Vec3.class);
+                }
+                mapField = Class.forName(OFEM + "TickCache").getField("map");
+                level.getChunk(0, 0);
+                level.setChunkForced(0, 0, true);
+                List<Entity> leftovers = new ArrayList<>();
+                level.getAllEntities().forEach(e -> { if (e.getTags().contains("skein_speedee_fixture")) leftovers.add(e); });
+                leftovers.forEach(Entity::discard);
+                cacheOwnership(level, server.getLevel(Level.NETHER));
+                blockChanges(level);
+                moveMemos(level);
+                try {
+                    Class.forName(OFEM + "EntityColliders");
+                    indexed = true;
+                    entityIndex(level);
+                } catch (ClassNotFoundException legacy) {
+                    indexed = false;
+                }
             }
             // Moving items invoke Entity.move. Four separated cells ensure the
             // grid runs in parallel even when the precedence graph declines.
@@ -176,7 +198,7 @@ public final class SpeedeeVerification {
                 check(level.addFreshEntity(entity), "stress entity rejected");
                 moving.add(entity);
             }
-            Skein.LOGGER.info("SpeeDeeEntity checks: cache ownership and same-tick block changes passed (collider index: {}); waiting for all forced chunks to tick", indexed);
+            if (speedee) Skein.LOGGER.info("SpeeDeeEntity checks: cache ownership and same-tick block changes passed (collider index: {}); waiting for all forced chunks to tick", indexed);
         } catch (Exception e) {
             throw new IllegalStateException("SpeeDeeEntity integration checks failed", e);
         }
@@ -239,7 +261,9 @@ public final class SpeedeeVerification {
     }
 
     private static Vec3 collision(Entity entity, Vec3 delta) throws Exception {
-        return (Vec3) collide.invoke(null, entity, delta);
+        return (Vec3) (collide.getParameterCount() == 3
+                ? collide.invoke(null, entity, entity.getBoundingBox(), delta)
+                : collide.invoke(null, entity, delta));
     }
 
     private static void blockChanges(ServerLevel level) throws Exception {
@@ -333,6 +357,11 @@ public final class SpeedeeVerification {
         TrackingVerification.beforeTick();
         // Exercise both schedulers, and both collision paths in each scheduler.
         SkeinConfig.Live.clusterEntities = ticks < 50;
+        // And both ways of ticking the dimensions: side by side, and in turn.
+        DimensionTicker.forceInTurn = (ticks & 4) != 0;
+        // And the entities on the three-offset grid eight ticks in sixteen.
+        if (ticks == 0) fineGridBefore = EntityTicker.fineGridTicks();
+        EntityTicker.forceFineGrid = (ticks & 8) != 0;
         for (int i = 0; i < moving.size(); i++) {
             ItemEntity entity = moving.get(i);
             entity.setPos(stressX(i), stressY(i), 64);
@@ -343,7 +372,8 @@ public final class SpeedeeVerification {
 
     private static void afterTick(ServerTickEvent.Post event) {
         if (moving.isEmpty()) return;
-        if (Boolean.getBoolean("skein.test.superchunk")) SuperChunkVerification.sample(event.getServer());
+        boolean fixtures = Boolean.getBoolean("skein.test.superchunk") || Boolean.getBoolean("skein.test.mods");
+        if (fixtures) SuperChunkVerification.sample(event.getServer());
         TrackingVerification.afterTick(event.getServer().overworld());
         check(TickMetrics.failureCount() == 0 && DimensionTicker.quarantined().isEmpty(), "parallel ticking failed");
         if (firstTick == null) {
@@ -357,6 +387,7 @@ public final class SpeedeeVerification {
         if (grid) gridTicks++;
         if (cluster) clusterTicks++;
         if (grid || cluster) parallelTicks++;
+        if (DimensionTicker.inTurn()) inTurnTicks++;
         if (ticks % 25 == 0) {
             Skein.LOGGER.info("SpeeDee stress frame {}: {} parallel entities, {} cluster entities, item tickCount {}, position {}",
                     ticks, TickMetrics.of(TickMetrics.Phase.ENTITIES).parallel(), TickMetrics.clusterEntities(),
@@ -364,7 +395,14 @@ public final class SpeedeeVerification {
         }
         if (++ticks < 100) return;
         check(gridTicks >= 45 && clusterTicks >= 40, "stress fixture did not exercise both parallel schedulers");
-        if (Boolean.getBoolean("skein.test.superchunk")) {
+        check(inTurnTicks >= 40 && inTurnTicks <= ticks - 40, "dimensions ticked in turn " + inTurnTicks + " of "
+                + ticks + " ticks");
+        DimensionTicker.forceInTurn = false;
+        EntityTicker.forceFineGrid = false;
+        long fineGrid = EntityTicker.fineGridTicks() - fineGridBefore;
+        check(fineGrid >= 40, "entities were placed on the three-offset grid in " + fineGrid + " level ticks");
+        String others = "";
+        if (fixtures) {
             // At speed 256, a particular block has roughly a 0.2% chance of
             // receiving no random tick in 100 ticks. With 96 leaves, requiring
             // all of them by that instant makes this fixture probabilistic.
@@ -374,6 +412,7 @@ public final class SpeedeeVerification {
                 return;
             }
             SuperChunkVerification.verify();
+            if (Boolean.getBoolean("skein.test.mods")) others = "; " + ModsVerification.verify(event.getServer());
         }
         for (int i = 0; i < moving.size(); i++) {
             ItemEntity entity = moving.get(i);
@@ -382,17 +421,18 @@ public final class SpeedeeVerification {
             entity.discard();
         }
         moving.clear();
-        String scanned = ChunkScanVerification.verify() + "; " + TrackingVerification.verify(event.getServer());
+        String scanned = ChunkScanVerification.verify() + "; " + TrackingVerification.verify(event.getServer())
+                + "; " + FilingVerification.verify();
         if (Boolean.getBoolean("skein.test.orbital")) {
             OrbitalVerification.start(event.getServer());
             return;
         }
-        finish(event.getServer(), (indexed ? "indexed" : "legacy") + " cache; concurrent rehash; tick/dimension/block invalidation; "
+        finish(event.getServer(), (speedee ? (indexed ? "indexed" : "legacy") + " cache; concurrent rehash; tick/dimension/block invalidation; " : "")
                 + parallelTicks + " parallel ticks (" + clusterTicks + " cluster, " + gridTicks + " grid) with 512 moving entities; "
-                + scanned);
+                + scanned + others);
     }
 
-    private static void finish(MinecraftServer server, String details) {
+    static void finish(MinecraftServer server, String details) {
         try {
             Files.writeString(Path.of("result.txt"), "PASS: " + details + "\n");
         } catch (Exception e) {

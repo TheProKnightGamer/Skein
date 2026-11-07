@@ -12,8 +12,11 @@ import org.spongepowered.asm.mixin.Pseudo;
 /**
  * A redstone-link frequency for a plain item is interned in a static
  * {@code IdentityHashMap}, filled the first time any link anywhere uses that
- * item. See {@link CreateCompat}; {@code Frequency} here is a compile-time
- * stub of Create's class.
+ * item. Its own lock, not {@link CreateCompat#LOCK}: a link's block entity
+ * looks up its frequencies when it loads, and world generation loads the
+ * ones in a structure on its own threads while a rotation walk may be
+ * holding that lock and waiting for the same chunk. See {@link CreateCompat};
+ * {@code Frequency} here is a compile-time stub of Create's class.
  */
 @HookFor({})
 @Pseudo
@@ -23,7 +26,7 @@ public abstract class CreateFrequencyMixin {
     @WrapMethod(method = "of")
     private static RedstoneLinkNetworkHandler.Frequency skein$of(ItemStack stack,
                                                                  Operation<RedstoneLinkNetworkHandler.Frequency> original) {
-        synchronized (CreateCompat.LOCK) {
+        synchronized (CreateCompat.FREQUENCY_LOCK) {
             return original.call(stack);
         }
     }

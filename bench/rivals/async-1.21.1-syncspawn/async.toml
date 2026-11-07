@@ -1,0 +1,6 @@
+["Async Config"]
+	#Worker threads for parallel ticking, set to Skein's bench threadCount.
+	maxThreads = 8
+	#Off: the chunk loop (spawning and random ticks) runs inside the tick, as it does without Async
+	#and as Skein's does. On (this version's default), it is handed to a pool thread and not waited for.
+	enableAsyncSpawn = false

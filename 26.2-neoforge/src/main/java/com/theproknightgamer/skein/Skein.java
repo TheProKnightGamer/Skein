@@ -104,6 +104,9 @@ public final class Skein {
         Demotions.load();
 
         boolean lost = Hooks.missing().stream().anyMatch(hook -> !hook.yielded() && !hook.features().isEmpty());
+        if (SkeinCompat.rival() != null) {
+            LOGGER.warn("Skein: {}", SkeinCompat.rival());
+        }
         if (!lost) {
             // Nothing missing; anything off was left to another mod on purpose.
             LOGGER.info("Skein: {}", Hooks.summary());
@@ -115,11 +118,12 @@ public final class Skein {
         int threads = SkeinConfig.resolveThreadCount();
         pool = new SkeinPool(threads);
         LOGGER.info("Skein: {} worker threads; dimensions {}, scheduled ticks {}, random ticks {}, "
-                        + "entities {}, block entities {}; {}-chunk cells, {}-block margin",
+                        + "spawning {}, entities {}, block entities {}; {}-chunk cells, {}-block margin",
                 threads,
                 SkeinConfig.Live.dimensions ? "on" : "off",
                 state(SkeinConfig.Live.scheduledTicks, TickMetrics.Phase.SCHEDULED_TICKS),
                 state(SkeinConfig.Live.randomTicks, TickMetrics.Phase.RANDOM_TICKS),
+                state(SkeinConfig.Live.spawning, TickMetrics.Phase.SPAWNING),
                 state(SkeinConfig.Live.entities, TickMetrics.Phase.ENTITIES),
                 state(SkeinConfig.Live.blockEntities, TickMetrics.Phase.BLOCK_ENTITIES),
                 SkeinConfig.Live.regionChunks,
@@ -159,11 +163,12 @@ public final class Skein {
         if (event.getServer().getTickCount() % every != 0) {
             return;
         }
-        StringBuilder line = new StringBuilder(String.format(
-                "Skein: %.2fx dimension overlap (%.2fms of level work in %.2fms wall)",
-                TickMetrics.speedup(),
-                TickMetrics.workNanos() / 1_000_000.0,
-                TickMetrics.wallNanos() / 1_000_000.0));
+        StringBuilder line = new StringBuilder(DimensionTicker.inTurn()
+                ? "Skein: no dimension overlap (the other dimensions are nearly idle)"
+                : String.format("Skein: %.2fx dimension overlap (%.2fms of level work in %.2fms wall)",
+                        TickMetrics.speedup(),
+                        TickMetrics.workNanos() / 1_000_000.0,
+                        TickMetrics.wallNanos() / 1_000_000.0));
         for (TickMetrics.Phase phase : TickMetrics.Phase.values()) {
             TickMetrics.Stats stats = TickMetrics.of(phase);
             if (!stats.ran()) {

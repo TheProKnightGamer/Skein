@@ -30,8 +30,10 @@ import java.util.function.Consumer;
  * edited at its border still has to land in the same cell. Which is the same
  * argument as everywhere else, applied to a span instead of a position.
  *
- * <p>Mob spawning, which vanilla interleaves with this in the same loop, stays
- * on the level-owning thread. See the README.
+ * <p>Mob spawning, which vanilla interleaves with this in the same loop, is
+ * split another way: its caps are a running total over the whole level, so
+ * only the questions it asks before spawning run on the pool. See
+ * {@link NaturalSpawns}.
  */
 public final class ChunkTicker {
     private ChunkTicker() {}

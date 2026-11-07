@@ -5,6 +5,7 @@ import com.theproknightgamer.skein.core.Hooks;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.theproknightgamer.skein.SkeinConfig;
+import com.theproknightgamer.skein.core.NaturalSpawns;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -18,7 +19,8 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * The mob census, when nothing is going to spawn.
+ * The mob census: on the pool while mobs spawn (see
+ * {@link NaturalSpawns#census}), and only once a second while they do not.
  *
  * <p>Every tick {@code tickChunks} walks every entity in the level to count
  * mobs per category and per chunk, and it does so before looking at whether
@@ -42,6 +44,7 @@ public abstract class SpawnCensusMixin {
 
     @Unique private NaturalSpawner.SpawnState skein$idleCensus;
     @Unique private long skein$idleCensusTime;
+    @Unique private final NaturalSpawns.Census skein$census = new NaturalSpawns.Census();
 
     @WrapOperation(method = "tickChunks", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/NaturalSpawner;createState(ILjava/lang/Iterable;Lnet/minecraft/world/level/NaturalSpawner$ChunkGetter;Lnet/minecraft/world/level/LocalMobCapCalculator;)Lnet/minecraft/world/level/NaturalSpawner$SpawnState;"))
@@ -50,7 +53,9 @@ public abstract class SpawnCensusMixin {
                                                            Operation<NaturalSpawner.SpawnState> original) {
         if (!SkeinConfig.Live.enabled || this.level.getGameRules().getBoolean(GameRules.RULE_DOMOBSPAWNING)) {
             this.skein$idleCensus = null;
-            return original.call(spawnableChunks, entities, chunks, caps);
+            NaturalSpawner.SpawnState census = NaturalSpawns.census(this.skein$census, this.level, spawnableChunks,
+                    entities, chunks, caps);
+            return census != null ? census : original.call(spawnableChunks, entities, chunks, caps);
         }
         long now = this.level.getGameTime();
         if (this.skein$idleCensus == null || now - this.skein$idleCensusTime >= SKEIN$IDLE_CENSUS_TICKS

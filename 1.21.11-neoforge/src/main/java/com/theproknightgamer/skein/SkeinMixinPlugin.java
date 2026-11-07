@@ -34,6 +34,11 @@ public final class SkeinMixinPlugin implements IMixinConfigPlugin {
      */
     private static final String SPEEDEE_ENTITY = "speedeeentity";
 
+    /** C2ME's scheduling module, a mod of its own inside C2ME's jar. */
+    private static final String C2ME_SCHEDULING = "c2me_opts_scheduling";
+
+    private static final String MID_TICK_TASKS = "compat.MidTickChunkTasksMixin";
+
     private static final String LITHIUM_STATUS_TRACKER =
             "net/caffeinemc/mods/lithium/common/world/chunk/ChunkStatusTracker.class";
 
@@ -99,8 +104,10 @@ public final class SkeinMixinPlugin implements IMixinConfigPlugin {
         }
         // Chunk tasks run from the end of every entity and block tick, cells included.
         if (installed("superchunk") && containsClass("superchunk",
-                "dev/superchunk/com/ishland/c2me/opts/scheduling/common/ServerMidTickTask.class")) {
-            mixins.add("compat.SuperChunkMidTickMixin");
+                "dev/superchunk/com/ishland/c2me/opts/scheduling/common/ServerMidTickTask.class")
+                || installed(C2ME_SCHEDULING) && containsClass(C2ME_SCHEDULING,
+                "com/ishland/c2me/opts/scheduling/common/ServerMidTickTask.class")) {
+            mixins.add(MID_TICK_TASKS);
         }
         // One redstone wire handler per level, entered from any parallel pass.
         if (installed("alternate_current")
@@ -150,6 +157,14 @@ public final class SkeinMixinPlugin implements IMixinConfigPlugin {
      */
     @Override
     public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+        // C2ME adds the method only while its mid-tick tasks are on, and they
+        // are off whenever its own config, a system property or another mod
+        // says so. The mixins that add it have run by now; with no method there
+        // is no task to keep out of a cell, so nothing to check either.
+        if (mixinClassName.endsWith("." + MID_TICK_TASKS)
+                && targetClass.methods.stream().noneMatch(method -> method.name.equals("executeTasksMidTick"))) {
+            return;
+        }
         try {
             Hooks.applied(targetClassName, targetClass, mixinClassName, mixinInfo);
         } catch (Throwable unexpected) {

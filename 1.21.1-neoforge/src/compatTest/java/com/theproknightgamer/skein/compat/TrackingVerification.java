@@ -76,7 +76,15 @@ public final class TrackingVerification {
         if (!ok) throw new AssertionError(message);
     }
 
+    /**
+     * {@code -PnoFakePlayer}: no player joins. The fake connection negotiates
+     * no mod's channels, and a mod that syncs its data to every joining player
+     * regardless (Placebo) fails the join with a payload NeoForge refuses.
+     */
+    private static final boolean SKIPPED = Boolean.getBoolean("skein.test.noFakePlayer");
+
     static void start(MinecraftServer server, ServerLevel level) {
+        if (SKIPPED) return;
         previousMin = TrackingPass.minEntities;
         TrackingPass.minEntities = 1;
         TrackingPass.keepLive = entity -> entity.getTags().contains(LIVE_TAG);
@@ -125,6 +133,7 @@ public final class TrackingVerification {
     }
 
     static void beforeTick() {
+        if (SKIPPED) return;
         if (player == null) return;
         connection.answer(player);
         // What the player's own tick would do: pair it with entities in chunks
@@ -200,6 +209,7 @@ public final class TrackingVerification {
 
     /** After each tick: the tick's packets, twin against twin and in tracker order. */
     static void afterTick(ServerLevel level) {
+        if (SKIPPED) return;
         if (player == null) return;
         try {
             if (received.isEmpty()) return;
@@ -236,6 +246,7 @@ public final class TrackingVerification {
     }
 
     static String verify(MinecraftServer server) {
+        if (SKIPPED) return "entity tracking not checked (-PnoFakePlayer)";
         TrackingPass.minEntities = previousMin;
         TrackingPass.keepLive = null;
         window = false;

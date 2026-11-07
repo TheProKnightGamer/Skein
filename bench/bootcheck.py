@@ -32,18 +32,21 @@ def main() -> int:
     ap.add_argument("--target", required=True, choices=sorted(TARGETS))
     ap.add_argument("--jar", required=True, type=Path)
     ap.add_argument("--extra-mod", action="append", default=[], type=Path)
+    ap.add_argument("--extra-config", action="append", default=[], type=Path,
+                    help="a config file to put in config/ (repeatable), e.g. another mod's options")
     ap.add_argument("--ticks", type=int, default=30, help="seconds to run before asking for status")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
     t = TARGETS[args.target]
     srv = BENCH / "servers" / args.target
-    reset(srv, "B", args.jar, args.extra_mod)
+    reset(srv, "B", args.jar, args.extra_mod, extra_configs=args.extra_config)
     console = srv / "bench-console.log"
     out = open(console, "w")
     proc = subprocess.Popen(launch_argv(srv, java_for(t.java)), cwd=srv, stdin=subprocess.PIPE, stdout=out,
                             stderr=subprocess.STDOUT, start_new_session=True)
-    result = {"target": args.target, "jar": args.jar.name, "extra_mods": [e.name for e in args.extra_mod]}
+    result = {"target": args.target, "jar": args.jar.name, "extra_mods": [e.name for e in args.extra_mod],
+              "extra_configs": [e.name for e in args.extra_config]}
 
     def say(cmd: str) -> None:
         if proc.poll() is None:

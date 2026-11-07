@@ -12,8 +12,25 @@ coordinate are deterministic, so runs A and B differ only in the jar.
               tick scans 9x2x9 for water) with water channels every 9 blocks
     mixed     all three (farm 32x32, pens and rings 24x24, 40x40 force-loaded), plus 480 animals on
               a platform in the nether (8x8 chunks, 16x16 force-loaded) so two levels are busy
+    heavy     mixed with four times the animals: 40 in each of the 144 pens (5760), the same farm,
+              rings and nether platform. Past what vanilla runs at 20 TPS, so where the threads run out
     quiet     no force-loading, randomTickSpeed 3, around each of 9 players: 10 animals, 3 hopper
               rings, a 16x16 farm. The regression guard: a normal server with nothing to parallelise.
+    idle      two players 512 blocks apart at vanilla's default view and simulation distance (10),
+              randomTickSpeed 3, each with 10 animals, one hopper ring and a 16x16 farm: a small
+              server where almost nothing happens, so whatever Skein costs per tick shows
+    spawning  the one scenario not on the superflat world: generated terrain with structures, nine
+              players 256 blocks apart at the default distances (10), and natural mob spawning on,
+              so the census and the spawner run every tick. Nothing is built; what spawned is
+              counted afterwards, by category, to compare (it is random, so not checked)
+    survival  the small server with spawning on: two players 512 blocks apart on the same
+              generated terrain, at the default distances (10), nothing built. What a quiet
+              server's spawner costs, and what the threads around it cost
+    stab      Orbital Strike Cannon's stab (power 1) without a stop: an always-active repeating
+              command block on the surface runs orbital:stab_power_1 every tick, 62 primed TNT in a
+              column from 20 blocks above it to 40 below, each exploding the tick it is summoned.
+              One player watches from 40 blocks above the column. Needs the pack's jar
+              (--extra-mod) in both configs; nothing to conserve, so only the players are checked
 """
 from __future__ import annotations
 
@@ -62,6 +79,7 @@ class Built:
     expect_items: int = 0
     random_tick_speed: int = 3
     forced_chunks: int = 0
+    observe: dict[str, list[str]] = field(default_factory=dict)       # group -> entity types counted after
     commands: int = 0
     seconds: float = 0.0
 
@@ -188,10 +206,41 @@ def grid3(step: int) -> list[tuple[int, int]]:
 
 BOTS_24 = grid3(128)   # every chunk of AREA_24 within 128 blocks of a player
 BOTS_32 = grid3(171)   # every chunk of AREA_32 within 128 blocks of a player
+BOTS_IDLE = [(0, 0), (512, 0)]
+BOTS_SPAWN = grid3(256)  # the players' spawning areas (8 chunks each way) just touch
+BOTS_SURVIVAL = [(0, 0), (512, 0)]
+BOTS_STAB = [(0, 0)]
+
+# server.properties a scenario changes from leg.py's defaults
+SERVER_OVERRIDES = {
+    "idle": {"view-distance": "10", "simulation-distance": "10"},
+    "spawning": {"level-type": "minecraft:normal", "generator-settings": "{}", "generate-structures": "true",
+                 "view-distance": "10", "simulation-distance": "10"},
+}
+SERVER_OVERRIDES["survival"] = SERVER_OVERRIDES["spawning"]
+SERVER_OVERRIDES["stab"] = {"enable-command-block": "true"}
+
+# What natural spawning made, counted after a spawning leg, by category; only types every target has
+SPAWN_COUNTS = {
+    "monster": ["zombie", "skeleton", "creeper", "spider", "enderman", "witch", "slime", "drowned", "husk", "stray",
+                "zombie_villager"],
+    "creature": ["cow", "sheep", "pig", "chicken", "rabbit", "horse", "donkey", "llama", "goat", "wolf", "fox", "frog",
+                 "panda", "parrot", "polar_bear", "ocelot", "turtle"],
+    "ambient": ["bat"],
+    "water": ["squid", "glow_squid", "dolphin", "cod", "salmon", "tropical_fish", "pufferfish", "axolotl"],
+}
 
 
 def build_layout(name: str) -> list[tuple[int, int]]:
-    """Where the nine players stand (at y=0, far above the build) for a scenario."""
+    """Where the players stand (at y=0, far above the build) for a scenario: one bot per entry."""
+    if name == "idle":
+        return BOTS_IDLE
+    if name == "spawning":
+        return BOTS_SPAWN
+    if name == "survival":
+        return BOTS_SURVIVAL
+    if name == "stab":
+        return BOTS_STAB
     return BOTS_24 if name in ("entities", "hoppers") else BOTS_32
 
 
@@ -226,13 +275,13 @@ def build(name: str, w: World) -> Built:
         b.forced_chunks = w.forceload(AREA_40)
         w.wait_loaded(AREA_40)
         w.farmland(AREA_32)
-    elif name == "mixed":
+    elif name in ("mixed", "heavy"):
         b = Built(name, BOTS_32, random_tick_speed=80)
         base(w, 80)
         b.forced_chunks = w.forceload(AREA_40)
         w.wait_loaded(AREA_40)
         w.farmland(AREA_32)
-        b.expect_entities["bench"] = w.pens(AREA_24, MOB_MIX, "bench")
+        b.expect_entities["bench"] = w.pens(AREA_24, MOB_MIX * (4 if name == "heavy" else 1), "bench")
         for x in range(AREA_24[0] + 8, AREA_24[2], 32):
             for z in range(AREA_24[1] + 8, AREA_24[3], 32):
                 b.hoppers += w.ring(x, Y_HOPPERS, z)
@@ -265,6 +314,33 @@ def build(name: str, w: World) -> Built:
                 b.hoppers += w.ring(bx + 4 + 4 * k, Y_HOPPERS, bz + 4)
             w.farmland((bx + 2, bz - 20, bx + 17, bz - 5))
         b.expect_entities["bench"] = n
+    elif name == "idle":
+        b = Built(name, BOTS_IDLE)
+        base(w, 3)
+        n = 0
+        for bx, bz in BOTS_IDLE:
+            w.wait_loaded((bx - 24, bz - 24, bx + 23, bz + 23))
+            n += w.pens((bx - 20, bz - 20, bx - 5, bz - 5), MOB_MIX, "bench", pen=15)
+            b.hoppers += w.ring(bx + 4, Y_HOPPERS, bz + 4)
+            w.farmland((bx + 2, bz - 20, bx + 17, bz - 5))
+        b.expect_entities["bench"] = n
+    elif name in ("spawning", "survival"):
+        bots = BOTS_SPAWN if name == "spawning" else BOTS_SURVIVAL
+        b = Built(name, bots, observe=SPAWN_COUNTS)
+        base(w, 3)
+        w.rule("spawning", "true")
+        # the players' own spawning areas, generated as they would be on a new server
+        for bx, bz in bots:
+            w.wait_loaded((bx - 128, bz - 128, bx + 127, bz + 127), timeout=300)
+    elif name == "stab":
+        b = Built(name, BOTS_STAB)
+        base(w, 3)
+        w.rule("command_output", "false")
+        area = (-32, -32, 31, 31)
+        b.forced_chunks = w.forceload(area)
+        w.wait_loaded(area)
+        w.cmd(f'setblock 0 {Y_SURF} 0 minecraft:repeating_command_block'
+              '{auto:1b,Command:"function orbital:stab_power_1"}')
     else:
         raise SystemExit(f"unknown scenario {name}")
     b.expect_items = len(b.hoppers) * ITEMS_PER_HOPPER
@@ -273,4 +349,4 @@ def build(name: str, w: World) -> Built:
     return b
 
 
-SCENARIOS = ["entities", "hoppers", "random", "mixed", "quiet"]
+SCENARIOS = ["entities", "hoppers", "random", "mixed", "heavy", "quiet", "idle", "spawning", "survival", "stab"]

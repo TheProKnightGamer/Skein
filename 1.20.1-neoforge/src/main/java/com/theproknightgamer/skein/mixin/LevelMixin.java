@@ -106,6 +106,8 @@ public abstract class LevelMixin implements SkeinLevel {
 
     @Shadow @Final @Mutable public RandomSource random;
 
+    @Shadow @Final @Mutable private Thread thread;
+
     @Unique
     private Partition<Entity> skein$entityPartition;
 
@@ -250,6 +252,13 @@ public abstract class LevelMixin implements SkeinLevel {
     @Override
     public void skein$bumpBlockEpoch() {
         this.skein$blockEpoch.incrementAndGet();
+    }
+
+    @Override
+    public Thread skein$rebindThread(Thread owner) {
+        Thread before = this.thread;
+        this.thread = owner;
+        return before;
     }
 
     @HookFor(Hooks.Feature.IN_LEVEL)

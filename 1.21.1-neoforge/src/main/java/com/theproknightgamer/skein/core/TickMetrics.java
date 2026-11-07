@@ -25,6 +25,7 @@ public final class TickMetrics {
     public enum Phase {
         SCHEDULED_TICKS("scheduled ticks"),
         RANDOM_TICKS("random ticks"),
+        SPAWNING("spawning"),
         ENTITIES("entities"),
         BLOCK_ENTITIES("block entities");
 
@@ -174,11 +175,16 @@ public final class TickMetrics {
         lastWorkNanos.addAndGet(nanos);
         // Index 0 is the latest sample, index 1 an exponentially smoothed
         // average -- a full ring buffer per dimension is more memory and more
-        // cache traffic than a status command justifies.
+        // cache traffic than a status command justifies. A sample counts for at
+        // most four times the average: a level whose thread was descheduled
+        // halfway through its tick, which on a busy machine happens to the
+        // emptiest level, has not got any busier, and the average decides which
+        // levels are worth a worker. A level that has grows the average by over
+        // a third a tick.
         long[] slot = perLevelNanos.computeIfAbsent(dimension, k -> new long[2]);
         synchronized (slot) {
             slot[0] = nanos;
-            slot[1] = slot[1] == 0 ? nanos : (slot[1] * 7 + nanos) / 8;
+            slot[1] = slot[1] == 0 ? nanos : (slot[1] * 7 + Math.min(nanos, slot[1] * 4)) / 8;
         }
     }
 

@@ -143,13 +143,30 @@ public final class TickContext {
 
     /** Marker thread type for the Skein pool, used as a cheap context carrier. */
     public static final class Worker extends Thread {
+        private static final java.lang.invoke.VarHandle PARKED;
+
+        static {
+            try {
+                PARKED = java.lang.invoke.MethodHandles.lookup().findVarHandle(Worker.class, "parked", boolean.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
         final Local local = new Local();
         /** Set by the worker before it parks, so {@link SkeinPool} knows who is worth waking. */
         public volatile boolean parked;
+        /** How long this worker spins for work before parking; only it reads or writes this. See {@link SkeinPool}. */
+        int spinBudget = 256;
 
         public Worker(Runnable body, String name) {
             super(body, name);
             setDaemon(true);
+        }
+
+        /** Clears {@link #parked} for exactly one of the threads that would wake this worker. */
+        boolean takeParked() {
+            return PARKED.compareAndSet(this, true, false);
         }
     }
 

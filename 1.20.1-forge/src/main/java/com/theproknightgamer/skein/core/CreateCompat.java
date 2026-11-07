@@ -24,6 +24,16 @@ import java.util.List;
  * means no ordering between them to get wrong. It is re-entrant, as a rotation
  * walk calls back into the network.
  *
+ * <p>It is also held across chunk loading. A rotation walk reads the block
+ * beside each member, and when that is in a chunk that is not loaded the read
+ * loads it, generating it if need be, all inside the walk. So nothing world
+ * generation reaches may take this lock: generation runs on threads of its
+ * own, and a walk waiting for a chunk whose generation is waiting for the
+ * walk never finishes, nor does the tick it is in. The one such path is the
+ * redstone-link frequency table, which every link's block entity enters when
+ * it loads -- including the ones in a structure being placed. It has
+ * {@link #FREQUENCY_LOCK}.
+ *
  * <p>The block entities whose own tick reaches past the margin are kept on the
  * level thread instead; see {@link #LONG_REACH}.
  */
@@ -31,6 +41,13 @@ public final class CreateCompat {
     private CreateCompat() {}
 
     public static final Object LOCK = new Object();
+
+    /**
+     * Held only while a frequency is looked up or added. Nothing inside
+     * waits on anything or takes another lock, so it can be taken anywhere,
+     * {@link #LOCK} held or not.
+     */
+    public static final Object FREQUENCY_LOCK = new Object();
 
     /**
      * Block entity types that tick on the level thread whenever they are

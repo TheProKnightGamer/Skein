@@ -40,8 +40,9 @@ public final class SkeinCommands {
         source.sendSuccess(() -> Component.literal("Skein").withStyle(ChatFormatting.AQUA), false);
 
         if (!SkeinConfig.Live.enabled) {
-            source.sendSuccess(() -> line("state", Hooks.allows(Hooks.Feature.CORE)
-                    ? "disabled (general.enabled=false)"
+            String rival = SkeinCompat.rival();
+            source.sendSuccess(() -> line("state", rival != null ? "disabled: " + rival
+                    : Hooks.allows(Hooks.Feature.CORE) ? "disabled (general.enabled=false)"
                     : "disabled: another mod changed code Skein depends on"), false);
             source.sendSuccess(() -> line("hooks", Hooks.summary()), false);
             return 1;
@@ -58,10 +59,15 @@ public final class SkeinCommands {
                         .withStyle(ChatFormatting.YELLOW), false);
             }
         }
-        source.sendSuccess(() -> line("dimension overlap", String.format("%.2fx  (%.2fms level work in %.2fms wall)",
-                TickMetrics.speedup(),
-                TickMetrics.workNanos() / 1_000_000.0,
-                TickMetrics.wallNanos() / 1_000_000.0)), false);
+        if (DimensionTicker.inTurn()) {
+            source.sendSuccess(() -> line("dimension overlap", "none: the other dimensions are nearly idle, "
+                    + "so they tick in turn on the server thread"), false);
+        } else {
+            source.sendSuccess(() -> line("dimension overlap", String.format("%.2fx  (%.2fms level work in %.2fms wall)",
+                    TickMetrics.speedup(),
+                    TickMetrics.workNanos() / 1_000_000.0,
+                    TickMetrics.wallNanos() / 1_000_000.0)), false);
+        }
 
         for (TickMetrics.Phase phase : TickMetrics.Phase.values()) {
             TickMetrics.Stats stats = TickMetrics.of(phase);
@@ -72,6 +78,15 @@ public final class SkeinCommands {
                     "%.2fx  (%.2fms in %.2fms) %d cells over %d passes, %d parallel / %d serial, %d deferred",
                     stats.overlap(), stats.workMillis(), stats.wallMillis(),
                     stats.cells(), stats.passes(), stats.parallel(), stats.serial(), stats.deferred())), false);
+        }
+
+        com.theproknightgamer.skein.core.Partition<?> entityGrid =
+                ((com.theproknightgamer.skein.core.SkeinLevel) source.getServer().overworld()).skein$entityPartition();
+        if (entityGrid.crowding() > 0) {
+            // What the last parallel entity tick was placed on, and how its four-pass grid shares out.
+            source.sendSuccess(() -> line("  entity grid (overworld)", String.format(
+                    "%s passes; on four, %.1f cells per thread",
+                    entityGrid.grid().offsets() == 3 ? "nine" : "four", entityGrid.crowding())), false);
         }
 
         if (TickMetrics.clusterEntities() > 0) {
@@ -149,6 +164,7 @@ public final class SkeinCommands {
         append(builder, "dimensions", SkeinConfig.Live.dimensions, null);
         append(builder, "scheduledTicks", SkeinConfig.Live.scheduledTicks, TickMetrics.Phase.SCHEDULED_TICKS);
         append(builder, "randomTicks", SkeinConfig.Live.randomTicks, TickMetrics.Phase.RANDOM_TICKS);
+        append(builder, "spawning", SkeinConfig.Live.spawning, TickMetrics.Phase.SPAWNING);
         append(builder, "entities", SkeinConfig.Live.entities, TickMetrics.Phase.ENTITIES);
         append(builder, "blockEntities", SkeinConfig.Live.blockEntities, TickMetrics.Phase.BLOCK_ENTITIES);
         return builder.isEmpty() ? "none" : builder.toString();

@@ -1,0 +1,3 @@
+["Async Config"]
+	#Worker threads for parallel ticking, set to Skein's bench threadCount; every other key at this version's default.
+	maxThreads = 8

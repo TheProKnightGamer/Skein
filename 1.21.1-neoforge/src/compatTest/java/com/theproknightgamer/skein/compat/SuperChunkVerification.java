@@ -36,15 +36,28 @@ final class SuperChunkVerification {
     private static final EnumMap<TickMetrics.Phase, Long> parallel = new EnumMap<>(TickMetrics.Phase.class);
     private static int samples;
     private static boolean scheduled;
+    private static boolean superchunk;
 
     private static void check(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }
 
-    static void start(MinecraftServer server) {
-        check(LithiumCompat.installed() && LithiumCompat.stillEnabled().isEmpty(), "unsafe Lithium startup options active");
-        check(SkeinConfig.Live.entities && SkeinConfig.Live.randomTicks && SkeinConfig.Live.blockEntities
-                && SkeinConfig.Live.scheduledTicks && !SkeinConfig.Live.parallelSaving, "SuperChunk phase policy incorrect");
+    /**
+     * @param superchunk whether SuperChunk is the mod under test; otherwise these
+     *                   are {@code ModsVerification}'s fixtures, beside whatever
+     *                   mods it was given
+     */
+    static void start(MinecraftServer server, boolean superchunk) {
+        if (superchunk) {
+            check(LithiumCompat.installed() && LithiumCompat.stillEnabled().isEmpty(), "unsafe Lithium startup options active");
+            check(SkeinConfig.Live.entities && SkeinConfig.Live.randomTicks && SkeinConfig.Live.blockEntities
+                    && SkeinConfig.Live.scheduledTicks && !SkeinConfig.Live.parallelSaving, "SuperChunk phase policy incorrect");
+        } else {
+            check(!LithiumCompat.installed() || LithiumCompat.stillEnabled().isEmpty(), "unsafe Lithium startup options active");
+            check(SkeinConfig.Live.entities && SkeinConfig.Live.randomTicks && SkeinConfig.Live.blockEntities
+                    && SkeinConfig.Live.scheduledTicks, "an in-level phase is off");
+        }
+        SuperChunkVerification.superchunk = superchunk;
         for (var phase : TickMetrics.Phase.values()) parallel.put(phase, 0L);
         for (ServerLevel level : server.getAllLevels()) {
             level.getGameRules().getRule(GameRules.RULE_DOMOBSPAWNING).set(false, server);
@@ -137,9 +150,13 @@ final class SuperChunkVerification {
     }
 
     static void verify() {
-        for (var entry : parallel.entrySet()) check(entry.getValue() > 0, "phase never ran in parallel: " + entry.getKey());
+        for (var entry : parallel.entrySet()) {
+            // Mob spawning is switched off in every level these fixtures use.
+            if (entry.getKey() == TickMetrics.Phase.SPAWNING) continue;
+            check(entry.getValue() > 0, "phase never ran in parallel: " + entry.getKey());
+        }
         check(SkeinConfig.Live.entities && SkeinConfig.Live.randomTicks && SkeinConfig.Live.blockEntities
-                && SkeinConfig.Live.scheduledTicks && !SkeinConfig.Live.parallelSaving, "reload lost phase policy");
+                && SkeinConfig.Live.scheduledTicks && (!superchunk || !SkeinConfig.Live.parallelSaving), "reload lost phase policy");
         for (Position p : hoppers) {
             Container hopper = (Container) p.level.getBlockEntity(p.pos);
             Container chest = (Container) p.level.getBlockEntity(p.pos.above());

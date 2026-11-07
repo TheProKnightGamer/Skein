@@ -1,0 +1,14 @@
+{
+  "structures": [
+    {
+      "structure": "skein_speedee_test:create_links",
+      "weight": 1
+    }
+  ],
+  "placement": {
+    "type": "minecraft:random_spread",
+    "spacing": 1,
+    "separation": 0,
+    "salt": 718293
+  }
+}

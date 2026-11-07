@@ -388,6 +388,10 @@ public final class CoreVerification {
         Partition<Integer> partition = new Partition<>();
         for (int trial = 0; trial < 100; trial++) {
             Grid grid = new Grid(128 + 32 * (trial % 5), 32);
+            if (trial % 4 == 3) {
+                // The three-offset grid made from it; see Grid.fine.
+                grid = Grid.fine(grid);
+            }
             partition.begin(grid);
             for (int i = 0; i < 1000; i++) {
                 double x = random.nextDouble() * 60000 - 30000, z = random.nextDouble() * 60000 - 30000;
@@ -396,7 +400,8 @@ public final class CoreVerification {
                 for (double min : new double[] { x, z }) {
                     int axis = grid.axis(min, min + span);
                     if (axis >= 0) {
-                        double start = (double) grid.cell(min, axis) * grid.regionBlocks() + axis * grid.regionBlocks() / 2;
+                        double start = (double) grid.cell(min, axis) * grid.regionBlocks()
+                                + axis * (grid.regionBlocks() / grid.offsets());
                         check(min - start >= 32 && start + grid.regionBlocks() - min - span >= 32, "unsafe grid interior");
                     }
                 }
@@ -424,34 +429,67 @@ public final class CoreVerification {
             partition.release();
             check(partition.all().isEmpty(), "partition retained items");
         }
-        for (int width : new int[] { 64, 80, 127, 128, 160, 384 }) {
-            for (int margin : new int[] { 0, 1, 16, 32 }) {
-                Grid grid = new Grid(width, margin);
-                for (int cell = -3; cell <= 3; cell++) {
-                    for (int offset : new int[] { 0, margin, width / 2, width - margin }) {
-                        double edge = cell * width + offset;
-                        for (double min : new double[] { Math.nextDown(edge), edge, Math.nextUp(edge) }) {
-                            for (double span : new double[] { 0, 1, 16, 65 }) {
-                                int expected = -1;
-                                for (int axis = 0; axis < 2; axis++) {
-                                    double shifted = min - axis * (width / 2);
-                                    double start = Math.floor(shifted / width) * width;
-                                    if (shifted - start >= margin
-                                            && start + width - (min + span - axis * (width / 2)) >= margin) {
-                                        expected = axis;
-                                        break;
+        for (int offsets = 2; offsets <= 3; offsets++) {
+            for (int width : offsets == 2 ? new int[] { 64, 80, 127, 128, 160, 384 } : new int[] { 96, 144, 192, 384 }) {
+                for (int margin : new int[] { 0, 1, 16, 32 }) {
+                    Grid grid = new Grid(width, margin, offsets);
+                    int step = width / offsets;
+                    for (int cell = -3; cell <= 3; cell++) {
+                        for (int offset : new int[] { 0, margin, step, 2 * step, width - margin }) {
+                            double edge = cell * width + offset;
+                            for (double min : new double[] { Math.nextDown(edge), edge, Math.nextUp(edge) }) {
+                                for (double span : new double[] { 0, 1, 16, 65 }) {
+                                    int expected = -1;
+                                    for (int axis = 0; axis < offsets; axis++) {
+                                        double shifted = min - axis * step;
+                                        double start = Math.floor(shifted / width) * width;
+                                        if (shifted - start >= margin
+                                                && start + width - (min + span - axis * step) >= margin) {
+                                            expected = axis;
+                                            break;
+                                        }
                                     }
+                                    check(grid.axis(min, min + span) == expected, "grid boundary assignment changed");
+                                    long packed = grid.locate(min, min + span);
+                                    if (expected < 0) check(packed == Grid.NO_CELL, "invalid span accepted");
+                                    else check((packed >> 2) == grid.cell(min, expected), "packed cell mismatch");
                                 }
-                                check(grid.axis(min, min + span) == expected, "grid boundary assignment changed");
-                                long packed = grid.locate(min, min + span);
-                                if (expected < 0) check(packed == Grid.NO_CELL, "invalid span accepted");
-                                else check((packed >> 1) == grid.cell(min, expected), "packed cell mismatch");
                             }
                         }
                     }
                 }
             }
         }
+        // Three offsets a margin's third apart cover every point three margins across.
+        Grid fine = Grid.fine(new Grid(128, 32));
+        check(fine != null && fine.regionBlocks() == 96 && fine.passes() == 9, "fine grid size changed");
+        for (int i = 0; i < 100000; i++) {
+            double x = random.nextDouble() * 60000 - 30000;
+            check(fine.axis(x, x) >= 0, "fine grid left a point uncovered");
+        }
+        // Cells per thread: four members at the middle of each of 400 cells of one pass
+        // are 400 even cells, 50 for each of eight threads; a pile of 1000 in one cell
+        // with ten strays is about one cell for the whole pool.
+        Partition<Integer> spread = new Partition<>();
+        spread.begin(new Grid(128, 32));
+        for (int i = 0; i < 1600; i++) {
+            double x = (i / 4 % 20) * 128 + 64, z = (i / 80) * 128 + 64;
+            spread.place(i, x, x, z, z);
+        }
+        spread.fileWide();
+        spread.sort();
+        check(Math.abs(spread.measureCrowding(8) - 50.0) < 1e-9, "even cells per thread changed");
+        spread.release();
+        spread.begin(new Grid(128, 32));
+        for (int i = 0; i < 1010; i++) {
+            double x = i < 1000 ? 64 : (i - 999) * 128 + 64;
+            spread.place(i, x, x, 64, 64);
+        }
+        spread.fileWide();
+        spread.sort();
+        double piled = spread.measureCrowding(8);
+        check(piled > 0.125 && piled < 0.13, "piled cells per thread changed");
+        spread.release();
     }
 
     /**
@@ -463,9 +501,13 @@ public final class CoreVerification {
     private static void widePartition() {
         Random random = new Random(9113);
         Partition<Integer> partition = new Partition<>();
-        for (int trial = 0; trial < 60; trial++) {
+        for (int trial = 0; trial < 120; trial++) {
             int margin = 32;
             Grid grid = new Grid(128 + 32 * (trial % 3), margin);
+            if (trial >= 60) {
+                // The same checks on the three-offset grid and its wide grid.
+                grid = Grid.fine(grid);
+            }
             partition.begin(grid);
             int count = 600;
             double[][] spans = new double[count][];
@@ -543,23 +585,26 @@ public final class CoreVerification {
         partition.release();
 
         // Only footprints the ordinary grid could hold somewhere are admitted: a ghast's
-        // (width 136) or a width of exactly a cell less two margins stays serial.
-        partition.begin(grid);
-        for (int i = 0; i < 40; i++) {
-            double x = 100.0 * i, z = 300 + 7.0 * i;
-            double reach = i < 10 ? 68 : i < 20 ? 32 : 16;
-            partition.place(i, x - reach, x + reach, z - reach, z + reach);
+        // (width 136) or a width of exactly a cell less two margins stays serial. The
+        // three-offset grid made from it admits the same.
+        for (Grid admitting : new Grid[] { grid, Grid.fine(grid) }) {
+            partition.begin(admitting);
+            for (int i = 0; i < 40; i++) {
+                double x = 100.0 * i, z = 300 + 7.0 * i;
+                double reach = i < 10 ? 68 : i < 20 ? 32 : 16;
+                partition.place(i, x - reach, x + reach, z - reach, z + reach);
+            }
+            partition.fileWide();
+            partition.sort();
+            java.util.Set<Integer> serialSet = new java.util.HashSet<>(partition.serial());
+            for (int i = 0; i < 20; i++) {
+                check(serialSet.contains(i), "an over-wide member left the level thread: " + i);
+            }
+            for (int i = 20; i < 40; i++) {
+                check(!serialSet.contains(i), "a villager-width member stayed serial: " + i);
+            }
+            partition.release();
         }
-        partition.fileWide();
-        partition.sort();
-        java.util.Set<Integer> serialSet = new java.util.HashSet<>(partition.serial());
-        for (int i = 0; i < 20; i++) {
-            check(serialSet.contains(i), "an over-wide member left the level thread: " + i);
-        }
-        for (int i = 20; i < 40; i++) {
-            check(!serialSet.contains(i), "a villager-width member stayed serial: " + i);
-        }
-        partition.release();
 
         // Fewer wide members than the minimum run serially, as before.
         partition.begin(grid);

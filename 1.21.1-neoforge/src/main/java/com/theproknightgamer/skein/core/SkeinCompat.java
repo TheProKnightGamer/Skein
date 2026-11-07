@@ -50,6 +50,7 @@ public final class SkeinCompat {
     private static final TickMetrics.Phase[] IN_LEVEL = {
             TickMetrics.Phase.SCHEDULED_TICKS,
             TickMetrics.Phase.RANDOM_TICKS,
+            TickMetrics.Phase.SPAWNING,
             TickMetrics.Phase.ENTITIES,
             TickMetrics.Phase.BLOCK_ENTITIES
     };
@@ -93,7 +94,7 @@ public final class SkeinCompat {
                 // feature still on here was turned back on in that file.
                 String how = "Skein: Lithium is installed and " + enabled.size() + " of its features cache "
                         + "per-level state that in-level threading cannot survive, so scheduled ticks, random "
-                        + "ticks, entities and block entities are off. Skein asks Lithium to turn these off, "
+                        + "ticks, spawning, entities and block entities are off. Skein asks Lithium to turn these off, "
                         + "but its config turns them back on. To use both, set these in "
                         + LithiumCompat.configurationFile() + " and restart:"
                         + LithiumCompat.instructions(enabled)
@@ -124,9 +125,61 @@ public final class SkeinCompat {
         for (TickMetrics.Phase phase : IN_LEVEL) {
             BLOCKED.put(phase, reason);
         }
-        Skein.LOGGER.warn("Skein: {} detected; scheduled ticks, random ticks, entities and block entities are off.",
+        Skein.LOGGER.warn("Skein: {} detected; scheduled ticks, random ticks, spawning, entities and block entities "
+                + "are off.",
                 hostile);
         Skein.LOGGER.warn("Skein: {}", reason);
+    }
+
+    private static volatile String rival;
+    private static volatile boolean rivalChecked;
+
+    /**
+     * Why Skein is off because another installed mod threads the same work its
+     * own way, or null.
+     *
+     * <p>Two schedulers over one level cannot both keep their promises, and
+     * these two do not keep Skein's:
+     *
+     * <ul>
+     *   <li>Async ticks entities on a pool of its own, and by default runs the
+     *       whole of spawning and random ticks on one more thread, alongside
+     *       the rest of the tick. Whichever thread waits for its entities runs
+     *       every dimension's chunk tasks while it waits. Skein's passes rest
+     *       on nothing else writing a level while they run, and dimension
+     *       threading on each level's tasks running on that level's thread.</li>
+     *   <li>DimThreads gives each dimension a thread of its own already, and
+     *       rewrites redstone wire to do it, which takes away one of Skein's
+     *       hooks.</li>
+     * </ul>
+     *
+     * <p>So with either installed, every feature is off, the ones that thread
+     * nothing included: the collision index and the projectile shortcuts are
+     * read on the assumption that no other thread moves entities meanwhile.
+     */
+    public static String rival() {
+        if (!rivalChecked) {
+            String found = null;
+            net.neoforged.fml.ModList mods = net.neoforged.fml.ModList.get();
+            if (mods != null && mods.isLoaded("async")) {
+                found = "Async is installed. It ticks entities on threads of its own and runs spawning and "
+                        + "random ticks on another, alongside the rest of the tick, and the thread that waits for "
+                        + "its entities runs every dimension's chunk tasks. Skein's passes rest on nothing else "
+                        + "writing a level while they run, and on each dimension's tasks running on its own "
+                        + "thread, so Skein is off. Remove one of the two.";
+            } else if (mods != null && mods.isLoaded("dimthread")) {
+                found = "DimThreads is installed. It already ticks each dimension on a thread of its own and "
+                        + "rewrites redstone wire to do it, so Skein is off rather than run a second scheduler "
+                        + "over the same levels. Remove one of the two.";
+            }
+            if (mods == null) {
+                // Too early to tell; asked again later.
+                return null;
+            }
+            rival = found;
+            rivalChecked = true;
+        }
+        return rival;
     }
 
     /**

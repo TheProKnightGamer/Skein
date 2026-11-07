@@ -40,7 +40,23 @@ JVM_FLAGS = ["-XX:+UseG1GC", "-XX:MaxGCPauseMillis=100", "-Dlog4j2.formatMsgNoLo
 WARMUP_S, SAMPLES, INTERVAL_S = 60, 12, 5
 LEG_DEADLINE_S = 14 * 60
 BOT_NAMES = [f"Bench{i}" for i in range(1, 10)]
-SKEIN_CONFIG = "# written by skein/bench/leg.py: defaults, except a fixed worker count\n[general]\n\tthreadCount = 8\n"
+SKEIN_THREADS = 8
+
+
+def skein_config(threads: int, sets: list[str] = ()) -> str:
+    """Skein's config: defaults, a fixed worker count, and any `section.key=value` from --skein-set."""
+    sections: dict[str, list[str]] = {"general": [f"threadCount = {threads}"]}
+    for item in sets:
+        key, _, value = item.partition("=")
+        section, _, name = key.strip().rpartition(".")
+        if not section or not name or not value:
+            raise SystemExit(f"--skein-set wants section.key=value, not {item!r}")
+        sections.setdefault(section, []).append(f"{name} = {value.strip()}")
+    text = "# written by skein/bench/leg.py: defaults, except a fixed worker count" \
+           + (" and " + ", ".join(sets) if sets else "") + "\n"
+    for section, lines in sections.items():
+        text += f"[{section}]\n" + "".join(f"\t{line}\n" for line in lines)
+    return text
 
 FLAT = ('{"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":2},'
         '{"block":"minecraft:grass_block","height":1}],"biome":"minecraft:plains"}')
@@ -143,7 +159,7 @@ def other_jvms(own: set[int]) -> list[dict]:
     return sorted(found, key=lambda j: -j["rss_mb"])
 
 
-def launch_argv(srv: Path, java: str) -> list[str]:
+def launch_argv(srv: Path, java: str, extra: list[str] = ()) -> list[str]:
     """The installer's own run.sh line, with our JVM, heap and flags."""
     lines = [l.strip() for l in (srv / "run.sh").read_text().splitlines()
              if re.match(r"^(exec\s+)?java\s", l.strip()) and "--onlyCheckJava" not in l]
@@ -151,7 +167,7 @@ def launch_argv(srv: Path, java: str) -> list[str]:
         raise SystemExit(f"no java line in {srv}/run.sh")
     tokens = shlex.split(lines[-1])
     tokens = tokens[tokens.index("java") + 1:]
-    argv = [java, f"-Xms{HEAP_MIN}", f"-Xmx{HEAP_MAX}", *JVM_FLAGS]
+    argv = [java, f"-Xms{HEAP_MIN}", f"-Xmx{HEAP_MAX}", *JVM_FLAGS, *extra]
     for a in tokens:
         if a in ("@user_jvm_args.txt", "$@", "||", "exit", "1"):
             continue
@@ -171,7 +187,64 @@ def port_busy(port: int) -> bool:
         return s.connect_ex((HOST, port)) == 0
 
 
-def reset(srv: Path, config: str, jar: Path | None, extra_mods: list[Path] = ()) -> None:
+def server_properties(scenario: str) -> str:
+    """leg.py's server.properties, with whatever the scenario changes (scenarios.SERVER_OVERRIDES)."""
+    over = scenarios.SERVER_OVERRIDES.get(scenario, {})
+    lines, seen = [], set()
+    for line in SERVER_PROPERTIES.splitlines():
+        key = line.split("=", 1)[0]
+        seen.add(key)
+        lines.append(f"{key}={over[key]}" if key in over else line)
+    lines += [f"{key}={value}" for key, value in over.items() if key not in seen]
+    return "\n".join(lines) + "\n"
+
+
+_CLK_TCK = os.sysconf("SC_CLK_TCK")
+
+
+def thread_group(comm: str) -> str:
+    """Which part of the server a thread belongs to, by its (15-character) name."""
+    if comm == "Server thread":
+        return "server"
+    if comm.startswith("Skein"):
+        return "skein_workers"
+    if comm.startswith(("GC Thread", "G1 ")):
+        return "gc"
+    if comm.startswith(("C1 ", "C2 ")) or "Compiler" in comm:
+        return "jit"
+    if comm.startswith("Worker-Main"):
+        return "worker_main"
+    if comm.startswith(("Netty", "IO-Worker")):
+        return "io"
+    return "other"
+
+
+def cpu_by_thread(pid: int) -> dict[int, tuple[str, float]]:
+    """Each live thread's group and the CPU seconds (user + system) it has used so far."""
+    out: dict[int, tuple[str, float]] = {}
+    for task in (Path("/proc") / str(pid) / "task").iterdir():
+        try:
+            raw = (task / "stat").read_text()
+        except OSError:
+            continue
+        comm = raw[raw.index("(") + 1:raw.rindex(")")]
+        fields = raw[raw.rindex(")") + 2:].split()
+        used = (int(fields[11]) + int(fields[12])) / _CLK_TCK  # utime, stime
+        out[int(task.name)] = (thread_group(comm), used)
+    return out
+
+
+def cpu_delta(start: dict[int, tuple[str, float]], end: dict[int, tuple[str, float]]) -> dict[str, float]:
+    """CPU seconds per group between two snapshots, from the threads alive at the end (a thread that
+    exited in between is lost, rather than subtracted)."""
+    out: dict[str, float] = {}
+    for tid, (g, used) in end.items():
+        out[g] = out.get(g, 0.0) + used - start.get(tid, (g, 0.0))[1]
+    return out
+
+
+def reset(srv: Path, config: str, jar: Path | None, extra_mods: list[Path] = (), scenario: str = "",
+          extra_configs: list[Path] = (), skein_threads: int = SKEIN_THREADS, skein_sets: list[str] = ()) -> None:
     for name in ("world", "logs", "crash-reports", "config", "mods", "usercache.json", "ops.json",
                  "banned-players.json", "banned-ips.json", "whitelist.json", "debug"):
         p = srv / name
@@ -184,19 +257,25 @@ def reset(srv: Path, config: str, jar: Path | None, extra_mods: list[Path] = ())
     for extra in extra_mods:
         shutil.copy2(extra, srv / "mods" / extra.name)
     (srv / "eula.txt").write_text("eula=true\n")
-    (srv / "server.properties").write_text(SERVER_PROPERTIES)
+    (srv / "server.properties").write_text(server_properties(scenario))
+    if extra_configs:
+        (srv / "config").mkdir(exist_ok=True)
+    for extra in extra_configs:
+        shutil.copy2(extra, srv / "config" / extra.name)
     if config == "B":
         shutil.copy2(jar, srv / "mods" / jar.name)
         (srv / "config").mkdir(exist_ok=True)
-        (srv / "config" / "skein-common.toml").write_text(SKEIN_CONFIG)
+        (srv / "config" / "skein-common.toml").write_text(skein_config(skein_threads, skein_sets))
 
 
 def scan_log(srv: Path) -> dict:
     log = srv / "logs" / "latest.log"
     if not log.exists():
         return {"missing": True}
-    errors, cant_keep_up, skein_warn, samples, paused = 0, 0, 0, [], False
+    errors, cant_keep_up, skein_warn, samples, paused, pass_stats = 0, 0, 0, [], False, []
     for line in log.read_text(errors="replace").splitlines():
+        if "Skein passStats" in line:
+            pass_stats.append(line[line.index("Skein passStats"):])
         if "Server empty for" in line:
             paused = True  # 1.21.2+ stops ticking with no players; the samples would be of an idle server
         if "Can't keep up" in line:
@@ -210,7 +289,7 @@ def scan_log(srv: Path) -> dict:
             if len(samples) < 12:
                 samples.append(sanitize(line)[:300])
     return {"error_lines": errors, "cant_keep_up": cant_keep_up, "skein_warn_lines": skein_warn,
-            "paused_when_empty": paused, "samples": samples}
+            "paused_when_empty": paused, "samples": samples, "pass_stats": pass_stats}
 
 
 def main() -> int:
@@ -223,9 +302,20 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--warmup", type=int, default=WARMUP_S)
     ap.add_argument("--samples", type=int, default=SAMPLES)
+    ap.add_argument("--extra-config", action="append", default=[], type=Path,
+                    help="a config file to put in config/ in both configs (repeatable), e.g. another mod's thread count")
     ap.add_argument("--extra-mod", action="append", default=[], type=Path,
                     help="another mod jar to install in both configs (repeatable)")
+    ap.add_argument("--jvm-arg", action="append", default=[],
+                    help="another JVM flag for the server (repeatable), e.g. -Dskein.passStats=true")
+    ap.add_argument("--cpus", help="run the server on these CPUs only (taskset -c, e.g. 12-15), like a small host")
+    ap.add_argument("--skein-threads", type=int, default=SKEIN_THREADS,
+                    help="Skein's threadCount (default 8; 0 is Skein's own default, one fewer than the CPUs it may use)")
+    ap.add_argument("--skein-set", action="append", default=[], metavar="SECTION.KEY=VALUE",
+                    help="another Skein config value (repeatable), e.g. entities.fineGridMinEntities=1024")
     ap.add_argument("--jfr", type=Path, help="record a Flight Recorder profile of the sampled window to this file")
+    ap.add_argument("--jfr-period-ms", type=int, default=10,
+                    help="Java method-sampling period for --jfr (the profile preset's 10 ms sees little of a short tick)")
     args = ap.parse_args()
 
     t = TARGETS[args.target]
@@ -249,10 +339,16 @@ def main() -> int:
         "jar_sha256": hashlib.sha256(jar.read_bytes()).hexdigest() if (jar and args.config == "B") else None,
         "started": time.strftime("%Y-%m-%d %H:%M:%S"), "ok": False,
         "extra_mods": [{"jar": e.name, "sha256": hashlib.sha256(e.read_bytes()).hexdigest()} for e in args.extra_mod],
+        "extra_configs": [{"file": e.name, "text": e.read_text()} for e in args.extra_config],
+        "jvm_args": args.jvm_arg,
+        "cpus": args.cpus, "skein_threads": args.skein_threads, "skein_sets": args.skein_set,
     }
-    reset(srv, args.config, jar, args.extra_mod)
+    reset(srv, args.config, jar, args.extra_mod, args.scenario, args.extra_config, args.skein_threads, args.skein_set)
     java = java_for(t.java)
-    argv = launch_argv(srv, java)
+    argv = launch_argv(srv, java, args.jvm_arg)
+    if args.cpus:
+        # taskset execs the server, so the process (and its /proc CPU accounting) is still the JVM.
+        argv = ["taskset", "-c", args.cpus, *argv]
     stdout = open(srv / "bench-console.log", "w")
     proc = subprocess.Popen(argv, cwd=srv, stdin=subprocess.PIPE, stdout=stdout, stderr=subprocess.STDOUT,
                             start_new_session=True)
@@ -285,8 +381,9 @@ def main() -> int:
 
         w = scenarios.World(rcon, t, print)
         layout = scenarios.build_layout(args.scenario)
-        bots = connect_all(BOT_NAMES, HOST, PORT, t.proto)
-        for name, (x, z) in zip(BOT_NAMES, layout):
+        names = BOT_NAMES[:len(layout)]
+        bots = connect_all(names, HOST, PORT, t.proto)
+        for name, (x, z) in zip(names, layout):
             w.cmd(f"gamemode creative {name}")
             w.cmd(f"tp {name} {x}.5 0 {z}.5")
         time.sleep(3.0)
@@ -307,9 +404,17 @@ def main() -> int:
         jcmd = str(Path(java).with_name("jcmd"))
         if args.jfr:
             args.jfr = args.jfr.resolve()
-            subprocess.run([jcmd, str(proc.pid), "JFR.start", "name=skeinbench", "settings=profile",
+            settings = "profile"
+            if args.jfr_period_ms != 10:
+                preset = Path(java).resolve().parent.parent / "lib" / "jfr" / "profile.jfc"
+                text = re.sub(r'(<event name="jdk.ExecutionSample">.*?<setting name="period"[^>]*>)10 ms',
+                              rf"\g<1>{args.jfr_period_ms} ms", preset.read_text(), count=1, flags=re.S)
+                settings = str(args.jfr.with_suffix(".jfc"))
+                Path(settings).write_text(text)
+            subprocess.run([jcmd, str(proc.pid), "JFR.start", "name=skeinbench", f"settings={settings}",
                             f"filename={args.jfr}"], check=True, capture_output=True, timeout=60)
         samples = []
+        cpu_start, cpu_t0 = cpu_by_thread(proc.pid), time.monotonic()
         next_at = time.monotonic()
         for _ in range(args.samples):
             next_at += INTERVAL_S
@@ -319,6 +424,12 @@ def main() -> int:
             if "overall" not in parsed:
                 raise RuntimeError(f"could not parse /{t.tps_command}: {text[:300]!r}")
             samples.append(parsed)
+        cpu_used, cpu_t1 = cpu_delta(cpu_start, cpu_by_thread(proc.pid)), time.monotonic()
+        # CPU per tick, every thread of the server: what a host pays, and what a busy-waiting
+        # worker would cost a server whose ticks are short. Ticks are wall time at 20 TPS.
+        ticks = (cpu_t1 - cpu_t0) * 20
+        result["cpu_ms_per_tick"] = {g: round(v * 1000 / ticks, 3) for g, v in sorted(cpu_used.items())}
+        result["cpu_ms_per_tick"]["total"] = round(sum(result["cpu_ms_per_tick"].values()), 3)
         result["loadavg_after"] = [round(x, 2) for x in os.getloadavg()]
         if args.jfr:
             subprocess.run([jcmd, str(proc.pid), "JFR.stop", "name=skeinbench"], check=True, capture_output=True,
@@ -346,6 +457,8 @@ def main() -> int:
             time.sleep(0.5)
         counts_after = {tag: w.count(f"@e[tag={tag}]") for tag in built.expect_entities}
         items = sum(w.items_in(*h) for h in built.hoppers)
+        observed = {group: {kind: w.count(f"@e[type=minecraft:{kind}]") for kind in kinds}
+                    for group, kinds in built.observe.items()}
         if frozen:
             rcon.command("tick unfreeze")
         online = sum(1 for b in bots if b.online)
@@ -355,8 +468,10 @@ def main() -> int:
             "items_expected": built.expect_items, "items_after": items, "counted_frozen": frozen,
             "bots_online_after": online, "list": listing.strip()[:200],
         }
+        if observed:
+            checks["observed"] = observed
         checks["pass"] = (counts_after == built.expect_entities == counts_before and items == built.expect_items
-                          and online == len(BOT_NAMES))
+                          and online == len(names))
         result["checks"] = checks
         result["ok"] = True
     except Exception as e:  # noqa: BLE001
@@ -388,7 +503,7 @@ def main() -> int:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(result, indent=1))
         print(f"{t.name} {args.scenario} {args.config}{args.rep}: "
-              f"{result.get('median_ms')} ms/tick ok={result['ok']} checks={result.get('checks', {}).get('pass')} "
+              f"{result.get('median_ms')} ms/tick cpu={result.get('cpu_ms_per_tick', {}).get('total')} ok={result['ok']} checks={result.get('checks', {}).get('pass')} "
               f"({result['leg_seconds']} s)", flush=True)
     return 0 if result["ok"] else 1
 

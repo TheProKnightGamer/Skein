@@ -81,4 +81,10 @@ public interface SkeinLevel {
     long skein$blockEpoch();
 
     void skein$bumpBlockEpoch();
+
+    /**
+     * Points {@code Level.thread} at {@code owner} and returns the thread it
+     * named before; see {@link DimensionTicker#tickOne}.
+     */
+    Thread skein$rebindThread(Thread owner);
 }

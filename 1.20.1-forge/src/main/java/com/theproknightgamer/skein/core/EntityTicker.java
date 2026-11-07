@@ -6,6 +6,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.profiling.InactiveProfiler;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.phys.AABB;
 import java.util.Optional;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
@@ -120,16 +121,21 @@ public final class EntityTicker {
             }
 
             // The cluster tier closes every barrier before the grid tier starts.
-            for (int i = 0; i < others.size(); i++) {
-                file(partition, others.get(i));
+            Grid fine = SkeinConfig.Live.fineGrid;
+            int placing = others.size() + (ranCluster ? 0 : candidates.size());
+            boolean onFine = fine != null && (forceFineGrid || SkeinConfig.Live.fineGridMinEntities > 0
+                    && placing >= SkeinConfig.Live.fineGridMinEntities && partition.crowded()
+                    && !partition.remeasure(REMEASURE_TICKS));
+            if (onFine) {
+                // Nothing is placed yet; the partition starts over on the finer grid.
+                partition.begin(fine);
+                FINE_GRID_TICKS.increment();
             }
-            if (!ranCluster) {
-                for (int i = 0; i < candidates.size(); i++) {
-                    file(partition, candidates.get(i));
-                }
-            }
+            fileAll(level, partition, others, ranCluster ? List.of() : candidates);
             if (!ParallelPass.run(level, partition, action, TickMetrics.Phase.ENTITIES, "entity")) {
                 runSerially(partition.all(), action);
+            } else {
+                judgeCrowding(partition, onFine);
             }
         } finally {
             // Also release on the small-population path and on tick failures.
@@ -143,6 +149,124 @@ public final class EntityTicker {
     private static void runSerially(List<Entity> entities, Consumer<Entity> action) {
         for (int i = 0; i < entities.size(); i++) {
             action.accept(entities.get(i));
+        }
+    }
+
+    /**
+     * Below this many entities, filing them on the level's own thread is
+     * cheaper than handing out the questions it asks. Tests lower it.
+     */
+    public static volatile int minParallelFiling = 512;
+
+    /**
+     * Cells each thread claims in an ordinary pass, smoothed over the ticks
+     * measured (see {@link Partition#measureCrowding}), below which the next tick
+     * is placed on the three-offset grid. On this bench's levels the ones the
+     * finer grid sped up had 1.2 (a few hundred animals to a pen block) and the
+     * one it slowed, mobs spawning around spread-out players, 2.7. The ordinary
+     * grid cannot be measured while the finer one is in use, so one tick in
+     * {@link #REMEASURE_TICKS} goes back to it to measure again.
+     */
+    public static volatile double crowdedCellsPerThread = 2.0;
+    private static final int REMEASURE_TICKS = 100;
+
+    /** Whether the next tick's members go on the finer grid, from how this tick's shared out on the ordinary one. */
+    private static void judgeCrowding(Partition<Entity> partition, boolean onFine) {
+        SkeinPool pool = Skein.pool();
+        if (pool == null || onFine) {
+            return;
+        }
+        partition.measureCrowding(pool.runners());
+        partition.crowded(partition.crowding() < crowdedCellsPerThread);
+    }
+
+    /** Tests: place on the three-offset grid whatever the count; see {@link Grid#fine}. */
+    public static volatile boolean forceFineGrid;
+    private static final java.util.concurrent.atomic.LongAdder FINE_GRID_TICKS = new java.util.concurrent.atomic.LongAdder();
+
+    /** Level ticks whose entities were placed on the three-offset grid, for the in-game suite. */
+    public static long fineGridTicks() {
+        return FINE_GRID_TICKS.sum();
+    }
+
+    /** Tests: answer every entity again on the level's thread after the pool has, and count differences. */
+    public static volatile boolean compareFiling;
+    private static final java.util.concurrent.atomic.LongAdder FILING_COMPARED = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder FILING_DIFFERED = new java.util.concurrent.atomic.LongAdder();
+
+    /** Entities whose filing answers from the pool were checked on the level's thread, and how many differed. */
+    public static long filingCompared() {
+        return FILING_COMPARED.sum();
+    }
+
+    public static long filingDiffered() {
+        return FILING_DIFFERED.sum();
+    }
+
+    /**
+     * Files {@code first} and then {@code second}, as {@link #file} would one by
+     * one, with what it asks of each entity answered on the pool.
+     *
+     * <p>Filing was the largest serial part of a busy entity phase: whether
+     * the entity is pinned -- above all whether the chunks around it are
+     * loaded -- and how far it reaches, from its box and its follow range, a
+     * few hash lookups each and over a millisecond of the level's own thread
+     * for fifteen hundred mobs. Every one of those answers reads only that
+     * entity and chunks nobody is changing, since no entity has ticked yet;
+     * so they are worked out on the pool, and the entities are placed here in
+     * the same order with the same spans, which gives the same cells.
+     */
+    private static void fileAll(ServerLevel level, Partition<Entity> partition, List<Entity> first,
+                                List<Entity> second) {
+        int split = first.size();
+        int count = split + second.size();
+        SkeinPool pool = Skein.pool();
+        if (count < minParallelFiling || pool == null || pool.size() < 2) {
+            for (int i = 0; i < split; i++) {
+                file(partition, first.get(i));
+            }
+            for (int i = 0; i < second.size(); i++) {
+                file(partition, second.get(i));
+            }
+            return;
+        }
+        boolean[] pinned = new boolean[count];
+        double[] spans = new double[count * 3];
+        Slices.run(level, count, i -> {
+            Entity entity = i < split ? first.get(i) : second.get(i - split);
+            if (isPinned(entity)) {
+                pinned[i] = true;
+                return;
+            }
+            int at = i * 3;
+            spans[at] = entity.getX();
+            spans[at + 1] = entity.getZ();
+            spans[at + 2] = reachBeyondMargin(entity);
+        });
+        if (compareFiling) {
+            for (int i = 0; i < count; i++) {
+                Entity entity = i < split ? first.get(i) : second.get(i - split);
+                int at = i * 3;
+                boolean pin = isPinned(entity);
+                boolean same = pin == pinned[i] && (pin || entity.getX() == spans[at] && entity.getZ() == spans[at + 1]
+                        && Double.compare(reachBeyondMargin(entity), spans[at + 2]) == 0);
+                FILING_COMPARED.increment();
+                if (!same) {
+                    FILING_DIFFERED.increment();
+                }
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            Entity entity = i < split ? first.get(i) : second.get(i - split);
+            if (pinned[i]) {
+                partition.pin(entity);
+                continue;
+            }
+            int at = i * 3;
+            double x = spans[at];
+            double z = spans[at + 1];
+            double reach = spans[at + 2];
+            partition.place(entity, x - reach, x + reach, z - reach, z + reach);
         }
     }
 
@@ -197,6 +321,10 @@ public final class EntityTicker {
      */
     private static double reachBeyondMargin(Entity entity) {
         double reach = Math.max(0.0, bodyReach(entity) - SkeinConfig.Live.borderMargin);
+        if (entity instanceof ItemEntity) {
+            // As far as another mod lets it merge; see ItemMerging.
+            return Math.max(reach, ItemMerging.reach(entity) - SkeinConfig.Live.borderMargin);
+        }
         if (!(entity instanceof LivingEntity living)
                 || !living.getAttributes().hasAttribute(Attributes.FOLLOW_RANGE)) {
             return reach;

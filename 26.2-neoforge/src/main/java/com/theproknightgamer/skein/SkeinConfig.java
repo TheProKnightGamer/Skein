@@ -2,6 +2,7 @@ package com.theproknightgamer.skein;
 
 import net.minecraft.world.entity.InsideBlockEffectApplier;
 import com.theproknightgamer.skein.core.Hooks;
+import com.theproknightgamer.skein.core.SkeinCompat;
 import com.theproknightgamer.skein.Skein;
 import com.theproknightgamer.skein.core.Grid;
 import com.theproknightgamer.skein.core.HazardWatch;
@@ -104,6 +105,7 @@ public final class SkeinConfig {
     private static final ModConfigSpec.BooleanValue ENTITY_CLUSTER_ENABLED;
     private static final ModConfigSpec.DoubleValue ENTITY_CLUSTER_REACH;
     private static final ModConfigSpec.IntValue ENTITY_CLUSTER_MIN;
+    private static final ModConfigSpec.IntValue ENTITY_FINE_GRID_MIN;
     private static final ModConfigSpec.DoubleValue ENTITY_CLUSTER_ISOLATION;
     private static final ModConfigSpec.BooleanValue ENTITY_CLUSTER_EXACT_PROJECTILES;
     private static final ModConfigSpec.ConfigValue<List<? extends String>> ENTITY_CLUSTER_TYPES;
@@ -111,6 +113,9 @@ public final class SkeinConfig {
 
     private static final ModConfigSpec.BooleanValue RANDOM_TICKS_ENABLED;
     private static final ModConfigSpec.IntValue RANDOM_TICK_MIN_CHUNKS;
+    private static final ModConfigSpec.BooleanValue PARALLEL_CHUNK_SCAN;
+    private static final ModConfigSpec.BooleanValue SPAWNING_ENABLED;
+    private static final ModConfigSpec.IntValue SPAWNING_MIN_CHUNKS;
 
     private static final ModConfigSpec.BooleanValue SCHEDULED_TICKS_ENABLED;
     private static final ModConfigSpec.IntValue SCHEDULED_TICK_MIN_COUNT;
@@ -191,8 +196,10 @@ public final class SkeinConfig {
                         "difference -- two thousand hoppers clear any sane count and still do not add",
                         "up to enough work to pay for a barrier.",
                         "With this on, every phase is timed end to end and runs whichever way has been",
-                        "cheaper, re-checking the other path every few hundred ticks. Turn it off to",
-                        "force the parallel path always, which is what earlier versions did.")
+                        "cheaper, re-checking the other path every few hundred ticks; and dimensions",
+                        "tick side by side only while the ones other than the busiest have enough to do",
+                        "to be worth waking a thread for. Turn it off to force the parallel path always,",
+                        "which is what earlier versions did.")
                 .define("adaptive", true);
         IGNORE_MOD_CONFLICTS = builder
                 .comment("Run the in-level phases even when a mod is installed whose optimisations assume one",
@@ -275,6 +282,15 @@ public final class SkeinConfig {
         ENTITY_MIN_COUNT = builder
                 .comment("Do not bother going parallel below this many ticking entities in a level.")
                 .defineInRange("minEntities", 100, 0, 100000);
+        ENTITY_FINE_GRID_MIN = builder
+                .comment("A level with at least this many entities to place, crowded into fewer cells than two",
+                        "for each thread, splits them over a finer grid: three offsets a third of a cell apart",
+                        "and nine passes instead of four, so each cell holds a quarter of the area. On a crowded",
+                        "level a pass otherwise waits on its busiest cells while the rest of the pool is idle;",
+                        "a level whose entities are spread out already has cells to spare and keeps the four",
+                        "passes. The margin, and with it the guarantee that nothing in one cell reaches another",
+                        "of its pass, is the same. 0 disables it.")
+                .defineInRange("fineGridMinEntities", 512, 0, 1000000);
         ENTITY_PIN_PLAYERS = builder
                 .comment("Tick players on the level-owning thread instead of in a cell.",
                         "A player tick reaches well past the player -- advancements, stats, the open",
@@ -373,14 +389,31 @@ public final class SkeinConfig {
         builder.comment("Random block and fluid ticks -- crop growth, grass spread, fire, ice and snow,",
                         "leaf decay -- run across cells. A random tick reaches a few blocks at most,",
                         "which makes this the safest of the in-level phases; the widest reach in vanilla",
-                        "is a sapling becoming a large tree.",
-                        "Mob spawning, which vanilla interleaves with this in the same loop, still runs",
-                        "on the level-owning thread: its caps are a running total over the whole level.")
+                        "is a sapling becoming a large tree. Mob spawning has its own section below.")
                 .push("randomTicks");
         RANDOM_TICKS_ENABLED = builder.define("enabled", true);
         RANDOM_TICK_MIN_CHUNKS = builder
                 .comment("Do not bother going parallel below this many randomly-ticking chunks in a level.")
                 .defineInRange("minChunks", 16, 0, 100000);
+        PARALLEL_CHUNK_SCAN = builder
+                .comment("Look up every simulated chunk's holder across the pool before the chunk tick visits",
+                        "them. Each lookup is a few reads that nearly always miss the CPU cache, so on a quiet",
+                        "server the walk costs about as much as the random ticks it leads to. The chunks are",
+                        "still visited on the level-owning thread, in vanilla's order.")
+                .define("parallelChunkScan", true);
+        builder.pop();
+
+        builder.comment("Natural mob spawning. Every tick the spawner tries a few random positions in each",
+                        "chunk near a player and checks each one against the blocks, the light, the biome's",
+                        "mob list and the structures there. Nearly all of that only reads the world, and it",
+                        "runs across the pool. Whether a mob is then spawned -- the mob caps, the spawn cost,",
+                        "the mob's own checks -- is still decided on the level-owning thread, chunk by chunk",
+                        "in vanilla's order, so the caps hold exactly as they do in vanilla.")
+                .push("spawning");
+        SPAWNING_ENABLED = builder.define("enabled", true);
+        SPAWNING_MIN_CHUNKS = builder
+                .comment("Do not bother going parallel below this many chunks to spawn in, in a level.")
+                .defineInRange("minChunks", 32, 0, 100000);
         builder.pop();
 
         builder.comment("Scheduled block and fluid ticks -- redstone, fluid flow, falling blocks,",
@@ -468,6 +501,11 @@ public final class SkeinConfig {
         public static volatile boolean parallelExplosionRays = true;
         public static volatile boolean threadedEntityTracking = true;
         public static volatile boolean randomTicks = true;
+        public static volatile boolean parallelChunkScan = true;
+        /** Not a setting: whether the purge is being counted; see {@code LookupTicketMixin}. */
+        public static volatile boolean lookupTicketsOnce = true;
+        public static volatile boolean spawning = true;
+        public static volatile int minSpawnChunks = 32;
         public static volatile boolean blockEntities = true;
         public static volatile boolean parallelSaving = false;
         public static volatile int minSaveChunks = 256;
@@ -484,6 +522,9 @@ public final class SkeinConfig {
         public static volatile int regionChunks = 8;
         public static volatile int borderMargin = 32;
         public static volatile Grid grid = new Grid(128, 32);
+        /** The three-offset grid for crowded levels, or null where it would not be finer; see {@link Grid#fine}. */
+        public static volatile Grid fineGrid = Grid.fine(grid);
+        public static volatile int fineGridMinEntities = 512;
         public static volatile int minEntities = 100;
         public static volatile int minRandomTickChunks = 16;
         public static volatile int minBlockEntities = 64;
@@ -615,40 +656,51 @@ public final class SkeinConfig {
         }
     }
 
+    private static boolean allows(Hooks.Feature feature) {
+        return Hooks.allows(feature) && SkeinCompat.rival() == null;
+    }
+
     public static void refresh() {
         // Cleared first, so a change that lands while this is running is picked
         // up next tick rather than lost.
         stale = false;
         // A feature whose hooks did not all make it into the game is off,
-        // whatever the file says; see Hooks.
-        Live.enabled = ENABLED.get() && Hooks.allows(Hooks.Feature.CORE);
-        Live.dimensions = DIMENSIONS_ENABLED.get() && Hooks.allows(Hooks.Feature.DIMENSIONS);
-        Live.entities = ENTITIES_ENABLED.get() && Hooks.allows(Hooks.Feature.ENTITIES);
+        // whatever the file says; see Hooks. So is everything, while a mod
+        // that threads the same work its own way is installed; see SkeinCompat.
+        Live.enabled = ENABLED.get() && allows(Hooks.Feature.CORE);
+        Live.dimensions = DIMENSIONS_ENABLED.get() && allows(Hooks.Feature.DIMENSIONS);
+        Live.entities = ENTITIES_ENABLED.get() && allows(Hooks.Feature.ENTITIES);
         Live.threadedProjectileQueries = THREADED_PROJECTILE_QUERIES.get()
-                && Hooks.allows(Hooks.Feature.PROJECTILE_QUERIES);
-        Live.collisionIndex = COLLISION_INDEX.get() && Hooks.allows(Hooks.Feature.COLLISION_QUERIES);
-        Live.parallelPistonPushes = PARALLEL_PISTON_PUSHES.get() && Hooks.allows(Hooks.Feature.PISTON_PUSHES);
-        Live.explosionHooks = Live.enabled && Hooks.allows(Hooks.Feature.EXPLOSIONS);
+                && allows(Hooks.Feature.PROJECTILE_QUERIES);
+        Live.collisionIndex = COLLISION_INDEX.get() && allows(Hooks.Feature.COLLISION_QUERIES);
+        Live.parallelPistonPushes = PARALLEL_PISTON_PUSHES.get() && allows(Hooks.Feature.PISTON_PUSHES);
+        Live.explosionHooks = Live.enabled && allows(Hooks.Feature.EXPLOSIONS);
         Live.parallelExplosionRays = PARALLEL_EXPLOSION_RAYS.get() && Live.explosionHooks;
-        Live.trackingHooks = Live.enabled && Hooks.allows(Hooks.Feature.ENTITY_TRACKING);
+        Live.trackingHooks = Live.enabled && allows(Hooks.Feature.ENTITY_TRACKING);
         Live.threadedEntityTracking = THREADED_ENTITY_TRACKING.get() && Live.trackingHooks;
-        Live.randomTicks = RANDOM_TICKS_ENABLED.get() && Hooks.allows(Hooks.Feature.RANDOM_TICKS);
-        Live.blockEntities = BLOCK_ENTITIES_ENABLED.get() && Hooks.allows(Hooks.Feature.BLOCK_ENTITIES);
-        Live.scheduledTicks = SCHEDULED_TICKS_ENABLED.get() && Hooks.allows(Hooks.Feature.SCHEDULED_TICKS);
+        Live.randomTicks = RANDOM_TICKS_ENABLED.get() && allows(Hooks.Feature.RANDOM_TICKS);
+        Live.blockEntities = BLOCK_ENTITIES_ENABLED.get() && allows(Hooks.Feature.BLOCK_ENTITIES);
+        Live.scheduledTicks = SCHEDULED_TICKS_ENABLED.get() && allows(Hooks.Feature.SCHEDULED_TICKS);
         Live.minScheduledTicks = SCHEDULED_TICK_MIN_COUNT.get();
         Live.borderMargin = REGION_MARGIN.get();
         Live.regionChunks = resolveRegionChunks(REGION_CHUNKS.get(), Live.borderMargin);
         Live.grid = new Grid(Live.regionChunks * 16, Live.borderMargin);
+        Live.fineGrid = Grid.fine(Live.grid);
+        Live.fineGridMinEntities = ENTITY_FINE_GRID_MIN.get();
         Live.adaptive = ADAPTIVE.get();
         Live.minEntities = ENTITY_MIN_COUNT.get();
         Live.clusterEntities = ENTITY_CLUSTER_ENABLED.get();
         Live.clusterReach = ENTITY_CLUSTER_REACH.get();
         Live.minClusterEntities = ENTITY_CLUSTER_MIN.get();
-        Live.parallelSaving = SAVING_ENABLED.get() && Hooks.allows(Hooks.Feature.PARALLEL_SAVING);
+        Live.parallelSaving = SAVING_ENABLED.get() && allows(Hooks.Feature.PARALLEL_SAVING);
         Live.minSaveChunks = SAVING_MIN_CHUNKS.get();
         Live.clusterIsolation = ENTITY_CLUSTER_ISOLATION.get();
         Live.exactProjectileIsolation = ENTITY_CLUSTER_EXACT_PROJECTILES.get();
         Live.minRandomTickChunks = RANDOM_TICK_MIN_CHUNKS.get();
+        Live.parallelChunkScan = PARALLEL_CHUNK_SCAN.get() && allows(Hooks.Feature.CHUNK_SCAN);
+        Live.lookupTicketsOnce = Hooks.allows(Hooks.Feature.LOOKUP_TICKETS);
+        Live.spawning = SPAWNING_ENABLED.get() && allows(Hooks.Feature.SPAWNING);
+        Live.minSpawnChunks = SPAWNING_MIN_CHUNKS.get();
         Live.minBlockEntities = BLOCK_ENTITY_MIN_COUNT.get();
         Live.blockEntityOrderLimit = BLOCK_ENTITY_ORDER_LIMIT.get();
         Live.pinPlayers = ENTITY_PIN_PLAYERS.get();
@@ -708,12 +760,15 @@ public final class SkeinConfig {
                 return c != base;
             } catch (NoSuchMethodException keepWalking) {
                 // declared further up
-            } catch (LinkageError | TypeNotPresentException unlinkable) {
+            } catch (LinkageError | RuntimeException unlinkable) {
                 // Looking a method up resolves every type in the class's
                 // method signatures, and a mod's block can declare one that
                 // names a client-only class, which a dedicated server cannot
                 // load. Nothing can be learned about such a class, so it is
                 // treated as one that reacts: the safe answer, and the slow one.
+                // NeoForge's RuntimeDistCleaner reports those client-only
+                // signatures as a plain RuntimeException (and that also covers
+                // TypeNotPresentException), so both are caught here.
                 // Asked once: each attempt makes the class loader log errors.
                 if (UNLINKABLE.add(c)) {
                     Skein.LOGGER.info("Skein: {} declares a method naming a class this server cannot load ({}). "

@@ -38,12 +38,37 @@ import java.util.function.Consumer;
  * workers: all {@code LevelTickEvent.Pre} fire before the phase opens and all
  * {@code Post} after it closes. Firing them from the workers would hand every
  * mod's tick listener a thread it has no reason to expect.
+ *
+ * <p>Only when there is something to overlap. On a server whose players are
+ * all in the overworld, the nether and the end tick in a few hundredths of a
+ * millisecond each, and what handing them to a worker saves the server thread
+ * is at most that. What it costs is waking the worker: a few microseconds on an
+ * idle machine, and on a busy one 70-150us a tick, the scheduler taking the
+ * server thread's core away as it woke them. So while the levels other than the
+ * busiest add up to less than twice what a batch's wakes have lately cost
+ * ({@link SkeinPool#wakeNanos}), and to less than {@link #INLINE_BELOW_MILLIS},
+ * they tick in turn on the server thread, in vanilla's order and each between
+ * its own events; and side by side again once they pass four times that, or
+ * {@link #THREAD_ABOVE_MILLIS} -- a player walking through a portal, a farm in
+ * the nether coming into range. With {@code general.adaptive} off they always
+ * tick side by side, as every phase then always runs in parallel.
  */
 public final class DimensionTicker {
     private DimensionTicker() {}
 
     /** Handed back to the vanilla loop when Skein has already ticked the levels. */
     public static final ServerLevel[] NO_LEVELS = new ServerLevel[0];
+
+    /** Below this, the levels other than the busiest together are never worth a worker; see the class comment. */
+    static final double INLINE_BELOW_MILLIS = 0.15;
+    /** Above this they always are. Apart from the first, so a level near the line does not change hands every tick. */
+    static final double THREAD_ABOVE_MILLIS = 0.3;
+
+    /** Whether the levels ticked in turn last tick, for having nothing to overlap. Server thread only. */
+    private static boolean inTurn;
+
+    /** Test switch: the levels tick in turn whatever their tick times. */
+    public static volatile boolean forceInTurn;
 
     private static final Comparator<ServerLevel> HEAVIEST_FIRST =
             Comparator.comparingDouble((ServerLevel level) -> -TickMetrics.averageMillis(level.dimension()));
@@ -96,6 +121,11 @@ public final class DimensionTicker {
         }
         Level current = TickContext.current();
         return current != null && (from != current || to != current);
+    }
+
+    /** Whether the levels are ticking in turn for want of anything to overlap; see the class comment. */
+    public static boolean inTurn() {
+        return inTurn;
     }
 
     public static Set<ResourceKey<Level>> quarantined() {
@@ -154,6 +184,7 @@ public final class DimensionTicker {
         // Before any level ticks, whichever way they tick: per-thread state that
         // only the server thread may build.
         AlternateCurrentCompat.prepare(server, levels);
+        ItemMerging.refresh();
         SkeinPool pool = Skein.pool();
         if (pool == null || !SkeinConfig.Live.enabled || !SkeinConfig.Live.dimensions || levels.length < 2) {
             return false;
@@ -186,6 +217,17 @@ public final class DimensionTicker {
         // for its own passes, and the busiest level stays on the thread vanilla
         // ticks it on. A stable sort, so ties keep the server's order.
         parallel.sort(HEAVIEST_FIRST);
+        double others = 0.0;
+        for (int i = 1; i < parallel.size(); i++) {
+            others += TickMetrics.averageMillis(parallel.get(i).dimension());
+        }
+        double wake = pool.wakeNanos() / 1_000_000.0;
+        double line = inTurn ? Math.min(THREAD_ABOVE_MILLIS, 4 * wake) : Math.min(INLINE_BELOW_MILLIS, 2 * wake);
+        inTurn = forceInTurn || SkeinConfig.Live.adaptive && others < line;
+        if (inTurn) {
+            tickInTurn(levels, haveTime, recordTime);
+            return true;
+        }
 
         long wallStart = Util.getNanos();
 
@@ -243,12 +285,66 @@ public final class DimensionTicker {
                 || SkeinConfig.Live.dimensionBlacklist.contains(key.identifier().toString());
     }
 
+    /**
+     * Vanilla's level loop, less the profiler (a profiled tick never gets
+     * here): each level's tick between its own events, and a level that throws
+     * crashes the server as it would there. But each level is entered as its
+     * owner for its tick, as {@link #tickOne} enters it, so whatever asks who
+     * owns a level -- the owner's chunk cache first of all -- answers as it does
+     * when the levels tick side by side. Left to vanilla's loop, the overworld
+     * of a quiet server lost that cache and ticked a seventh slower.
+     */
+    private static void tickInTurn(ServerLevel[] levels,
+                                   BooleanSupplier haveTime,
+                                   BiConsumer<ServerLevel, Long> recordTime) {
+        for (ServerLevel level : levels) {
+            EventHooks.fireLevelTickPre(level, haveTime);
+            long start = Util.getNanos();
+            TickContext.State previous = TickContext.enter(level, false, null);
+            try {
+                level.tick(haveTime);
+            } catch (Throwable t) {
+                CrashReport report = CrashReport.forThrowable(t, "Exception ticking world");
+                level.fillReportDetails(report);
+                throw new ReportedException(report);
+            } finally {
+                TickContext.exit(previous);
+                long elapsed = Util.getNanos() - start;
+                recordTime.accept(level, elapsed);
+                TickMetrics.recordLevel(level.dimension(), elapsed);
+            }
+            EventHooks.fireLevelTickPost(level, haveTime);
+        }
+    }
+
+    /**
+     * Ticks one level on the calling thread, which for that long is the level's
+     * thread in name too.
+     *
+     * <p>A level records the thread it was loaded on twice, in
+     * {@code Level.thread} and in its chunk source's {@code mainThread}, and
+     * vanilla's four readers of them already answer by ownership instead (see
+     * {@code ServerChunkCacheMixin}). Other mods read the fields directly. C2ME
+     * throws from the head of the chunk source's tick and from entity loading
+     * when the caller is not the thread named there, refuses the level's random
+     * to anyone else, and lets only that thread drain the level's queue while
+     * it waits for a chunk -- anyone else blocks on a chunk that queue was
+     * needed to finish. So the fields name whoever ticks the level, as
+     * DimThread has them do, and go back to the server thread with the tick.
+     * Inside an in-level pass they still name the level's owner, which the
+     * pass's workers are not: they load no chunks and draw from randoms of
+     * their own.
+     */
     private static void tickOne(ServerLevel level,
                                 BooleanSupplier haveTime,
                                 BiConsumer<ServerLevel, Long> recordTime,
                                 AtomicReference<Throwable> fatal) {
         long start = Util.getNanos();
         TickContext.State previous = TickContext.enter(level, false, null);
+        Thread owner = Thread.currentThread();
+        SkeinChunkSource chunkSource = (SkeinChunkSource) level.getChunkSource();
+        Thread levelThread = ((SkeinLevel) level).skein$rebindThread(owner);
+        Thread chunkThread = chunkSource.skein$rebindThread(owner);
         try {
             level.tick(haveTime);
         } catch (Throwable t) {
@@ -270,6 +366,8 @@ public final class DimensionTicker {
                         level.dimension().identifier(), t);
             }
         } finally {
+            chunkSource.skein$rebindThread(chunkThread);
+            ((SkeinLevel) level).skein$rebindThread(levelThread);
             TickContext.exit(previous);
             long elapsed = Util.getNanos() - start;
             recordTime.accept(level, elapsed);

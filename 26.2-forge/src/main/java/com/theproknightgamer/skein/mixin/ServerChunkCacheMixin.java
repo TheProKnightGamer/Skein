@@ -10,7 +10,9 @@ import com.theproknightgamer.skein.core.ChunkSlots;
 import com.theproknightgamer.skein.core.DeferredWork;
 import com.theproknightgamer.skein.core.DimensionTicker;
 import com.theproknightgamer.skein.core.HookFor;
+import com.theproknightgamer.skein.core.LookupTickets;
 import com.theproknightgamer.skein.core.Hooks;
+import com.theproknightgamer.skein.core.SkeinChunkSource;
 import com.theproknightgamer.skein.core.SkeinLevel;
 import com.theproknightgamer.skein.core.TickContext;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -22,7 +24,6 @@ import net.minecraft.server.level.ChunkLevel;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ChunkResult;
 import java.util.function.Consumer;
-import net.minecraft.server.level.Ticket;
 import net.minecraft.world.level.TicketStorage;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.util.profiling.ProfilerFiller;
@@ -38,6 +39,7 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -93,9 +95,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 // merged method from an equal-priority config. Skein cannot make that
 // combination fast (see SkeinCompat), but it must not stop the game loading.
 @Mixin(value = ServerChunkCache.class, priority = 1500)
-public abstract class ServerChunkCacheMixin {
+public abstract class ServerChunkCacheMixin implements SkeinChunkSource {
 
-    @Shadow @Final protected Thread mainThread;
+    @Shadow @Final @Mutable protected Thread mainThread;
 
     @Shadow @Final public ServerLevel level;
 
@@ -133,6 +135,13 @@ public abstract class ServerChunkCacheMixin {
             return null;
         }
         return main;
+    }
+
+    @Override
+    public Thread skein$rebindThread(Thread owner) {
+        Thread before = this.mainThread;
+        this.mainThread = owner;
+        return before;
     }
 
     @HookFor(Hooks.Feature.IN_LEVEL)
@@ -326,7 +335,7 @@ public abstract class ServerChunkCacheMixin {
     private void skein$parkTicket(ChunkPos pos, ChunkStatus status) {
         TicketStorage storage = this.ticketStorage;
         int ticketLevel = ChunkLevel.byStatus(status);
-        Runnable write = () -> storage.addTicket(new Ticket(TicketType.UNKNOWN, ticketLevel), pos);
+        Runnable write = () -> ((LookupTickets.Once) storage).skein$addLookupTicket(pos, ticketLevel);
         if (!skein$parkWrite(write)) {
             write.run();
         }

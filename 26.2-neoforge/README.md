@@ -4,7 +4,8 @@ By **TheProKnightGamer**.
 
 Ticks Minecraft's dimensions on separate threads, and the work inside a
 dimension -- redstone and fluids, random ticks, entities, block entities --
-across separate spatial regions. NeoForge 26.2 (26.2.0.88+, Java 25), server-side. All five phases are
+across separate spatial regions, and spreads the questions mob spawning asks
+before each spawn over the pool. NeoForge 26.2 (26.2.0.88+, Java 25), server-side. All six phases are
 on by default. Clients do not need it.
 
 This is the 26.2 line. It follows the 1.21.11 line feature for feature, with
@@ -55,6 +56,14 @@ disabled in config) the real array comes back and vanilla runs untouched.
 `LevelTickEvent.Pre` and `.Post` still fire on the server thread — all the
 `Pre`s before the phase opens, all the `Post`s after it closes. No mod's tick
 listener gets handed a thread it has no reason to expect.
+
+When the other dimensions have next to nothing to do -- every player in the
+overworld, the nether and the end each ticking in a few hundredths of a
+millisecond -- there is nothing to overlap, and on a busy machine waking a
+worker for them costs the server thread more than that. They then tick in turn
+on the server thread, in vanilla's order with each level's events around its
+own tick, and side by side again once they have work worth a thread.
+`/skein status` says which.
 
 ### The split
 
@@ -107,6 +116,22 @@ is why the two defaults (8 chunks against 32 blocks) sit where they do, and the
 config raises the cell size to meet the margin rather than quietly pushing work
 back into the serial set. Raising the margin costs cell size -- and therefore
 the number of cells -- rather than costing coverage.
+
+**Nine grids for a crowded level.** What one pass of a cell holds is the 64-block
+square at its middle, and on a crowded level a pass waits on its busiest such
+square while the rest of the pool is idle. Three grids per axis, a third of a
+cell apart, need only three margins: a 96-block cell whose pass holds a 32-block
+square, a quarter of the entities, over nine passes instead of four. The safety
+argument is the same one -- two cells of one pass are neighbours on one grid,
+their interiors two margins apart. A level uses it when it has at least
+`entities.fineGridMinEntities` (512) entities to place and they crowd into fewer
+than two cells for each thread on the four-pass grid, counting a cell by its
+share of the pass; it goes back to the four passes one tick in a hundred to
+measure again. Penned animals came to 1.2 cells a thread; mobs spawning around
+spread-out players to 2.7, and nine passes made that level 3% slower, so it keeps
+four. Mobs too wide for the finer grid keep the wide grid's four passes. On the
+bench's most crowded level, 5,760 penned animals, the tick fell 7.5% for 3% less
+CPU ([report](docs/fine-grid-2026-11-05.md)).
 
 ### Scheduled ticks
 
@@ -182,12 +207,62 @@ across -- all comfortably inside the default margin.
 
 Vanilla walks its ticking chunks once and does three things per chunk: increment
 inhabited time, offer the chunk to the mob spawner, random-tick it. Only the last
-is safe to run across threads, so Skein files the chunk instead of ticking it,
+is safe to split by cells (the spawner is split another way; see *Mob spawning*),
+so Skein files the chunk instead of ticking it,
 lets the loop finish everything else serially, and runs the phase just before the
 loop broadcasts its results. Which means all spawning now happens before all
 random ticking rather than the two being interleaved chunk by chunk; the only
 thing that can see the difference is a spawn attempt that would have noticed a
 block grown earlier in the same loop, one tick sooner.
+
+### Mob spawning
+
+Each tick, before anything spawns, the spawner takes a census: it walks every
+entity in the level to count each mob category against the level's cap and each
+player's local cap. Then it visits every chunk near a player in a shuffled
+order, and for each category still under its caps it tries a few random
+positions and asks each one a string of questions: is the nearest player far
+enough away and near enough, which mobs do the biome and any structure there
+offer, are the blocks and the light right for this mob, would it fit. Nearly
+every position fails one of them. Only one that passes them all leads to a mob
+being created, checked against the entities around it, finalized and added.
+
+The caps are what kept this on one thread. They are running totals, read before
+every chunk's attempt and raised by every spawn, so two chunks spawning side by
+side could both slip under a cap that only had room for one -- which changes a
+mob farm's rate. But the questions do not touch the caps. They read blocks,
+light, biomes, structure references and where the players are, and nothing the
+loop writes. So Skein asks them first, for every chunk at once, on the pool,
+keeping each attempt's surviving positions in the order they were tried and in
+the spawner's own groups. Then the level-owning thread goes through the chunks
+in vanilla's shuffled order and, at each one's turn, does exactly what vanilla
+does with those positions: the cap check, the spawn cost, the mob, its own
+checks against the entities there now, `finalizeSpawn`, the add, the group and
+cluster limits. Every cap is checked where vanilla checks it, against counts
+that include every mob spawned earlier in the loop, so the caps hold as they do
+in vanilla.
+
+A category already at its cap when the loop begins is not planned at all:
+counts only rise during the loop, so it would fail at its turn too, and that
+turn's check is still made. The census is split the same way, with its
+per-entity lookups on the pool and its totals added up on the level-owning
+thread in the entities' own order, so the state it builds is vanilla's down to
+the order of its charges. On 1.21.11 and 26.2 the walk that finds the spawning
+chunks has its lookups on the pool too, as the random ticks' walk does, and is
+compared with vanilla's own walk the same way. The census goes to the pool from
+1,024 entities and that walk from 2,048 chunks: below those each is under a
+millisecond, and on a two-player server waking the pool for them cost a few
+percent more CPU for a tick no shorter. The attempts are timed both ways like
+every other phase and take the cheaper way; on that server it was mostly the
+pool, by a few tenths of a millisecond.
+
+The positions come from each worker's own draw of the level's random source, so
+they are not the sequence vanilla's source would have produced, but they have
+the same distribution. A plan that throws -- a structure reference into a chunk
+a worker may not load -- leaves that chunk and category to vanilla's own attempt
+at its turn. Another mod that changes the spawner's loops switches this off (see
+the hook audit under *Sharing code with other mods*), and so does
+`spawning.enabled = false`. See [the spawning report](docs/spawning-2026-10-24.md).
 
 ### Entities
 
@@ -426,9 +501,7 @@ With the updated **SuperChunk cell bridge**, SuperChunk also writes these option
 off before Lithium applies its mixins, for either bundled or standalone Lithium.
 SuperChunk finds Skein by package, so it needs a build that knows
 `com.theproknightgamer.skein`: one that only knows the older package roots does
-not see Skein at all, and its chunk-manager thread check then throws
-`Async ticking server chunk manager` on Skein's dimension workers, which drops
-the nether and the end back to serial on their first tick. SuperChunk builds
+not see Skein at all. SuperChunk builds
 without the bridge keep the dimension-only compatibility policy. Entities, random blocks, block entities,
 and scheduled ticks can then use Skein's workers. Chunk generation,
 lighting, and serialization stay with SuperChunk; Skein's parallel-saving phase
@@ -494,12 +567,23 @@ passes through, whatever order the mixins apply in.
 ### What other mods see of a worker
 
 A worker ticking a level is that level's thread for the tick, and other mods
-are told so in the two ways they ask. Forge's and NeoForge's `EffectiveSide`
+are told so in the three ways they ask. Forge's and NeoForge's `EffectiveSide`
 reads the thread group, and the workers are started by the server thread, so
 they share its group and answer `SERVER`. Cupboard reads the thread name: it
 holds back any entity added from a thread without "server" in its name until
 the next add on one that has it, which under Skein might never come, so drops
 and spawns sat in its queue. The workers are named `Skein Server Worker #N`.
+
+The third is the level itself. A level records the thread it was loaded on
+twice, in `Level.thread` and in its chunk source's `mainThread`, and C2ME
+compares against them directly: it throws from the head of the chunk source's
+tick and from entity loading when the caller is any other thread, refuses the
+level's random to any other thread, and lets only that thread drain the
+level's chunk queue while it waits for a chunk. For each dimension's tick both
+fields name the thread ticking it, as DimThread has them do, and they name the
+server thread again once the tick ends. Inside an in-level pass they name the
+thread coordinating the pass, not its other workers, which load no chunks and
+draw from randoms of their own.
 
 ### Mods Skein makes room for
 
@@ -521,6 +605,33 @@ that and a reading of the mods' code turned up, and what Skein does about it:
   its own handler for each level, built by Alternate Current's own constructor
   before levels tick and sharing the level handler's config. Tested with 100
   detector-wire-lamp circuits through six day/night flips, matching vanilla.
+- **C2ME** (tested with 0.4.0-alpha.0.106 on NeoForge 1.21.1, at its defaults
+  and with `midTickChunkTasksInterval = -1`). Its thread checks pass on Skein's
+  workers (see above), so no C2ME setting needs changing for dimension
+  threading. Its mid-tick chunk tasks run a chunk task on the server thread
+  after every entity and block tick; while that thread is inside a cell, the
+  task waits for the pass to end, as SuperChunk's copy does. On a dedicated
+  server C2ME's client module logs `Attempted to load class
+  net/minecraft/client/Options for invalid dist DEDICATED_SERVER` and the like
+  at startup: those mixins are for the client and are skipped, with or without
+  Skein.
+- **Mods that widen how far dropped items merge**: Get It Together, Drops! (two
+  blocks every way by default, up to 500) and Staaaaaaaaaaaack (a block and a
+  quarter sideways, up to 10). The cluster tier gives an item a reach of two
+  blocks, so two items a little further apart ran at once and could both merge
+  with the same third item: a lattice of 512 items 2.2 blocks apart lost items
+  in both runs. An item's reach now follows those mods' settings, read once a
+  tick, and a box wider than a cell's margin files the item by it.
+- **Async** and **DimThreads** do Skein's job their own way. Async ticks entities
+  on threads of its own and runs spawning and random ticks on another, alongside
+  the rest of the tick; DimThreads ticks each dimension on a thread of its own and
+  rewrites redstone wire to do it. With either installed, Skein switches every
+  feature off and says why in the log and in `/skein status`. Use one or the other.
+- **Other optimisation mods** -- ModernFix, FerriteCore, Lithium and its ports,
+  C2ME, ScalableLux, Noisium, Clumps, FastSuite, FastFurnace, FastWorkbench, AI
+  Improvements, Let Me Despawn, Fast Async World Save, chunk-loading and saving
+  mods, spark, Chunky and more -- were run beside Skein with nothing to change;
+  versions and how in [the report](docs/optimization-mods-2026-10-27.md).
 - **Large entities.** An entity is filed by whichever is larger, its follow range
   or its own box plus three blocks. A mob is a block or two wide and nothing
   changes; a Create contraption, a ship or another moving structure wider than a
@@ -860,11 +971,38 @@ directions, and wakes only workers that are actually parked. A pass is a few
 milliseconds of work split into pieces that finish microseconds apart; a barrier
 that parks immediately pays a thread wakeup for every one of them.
 
+How long an idle worker spins is learned, per worker: doubled when a spin ends
+with work waiting, halved when it ends in a park. A worker that finishes its
+cell early usually waits out the rest of the pass, and the gap to the next batch
+is then longer than any spin worth paying for. Measured on a quiet server's
+tick, a fixed spin was half of everything the workers spent beyond their actual
+work, and won no time; where batches really do follow each other within
+microseconds, the spin grows back.
+
+Waking a parked worker is a system call, and on a machine with other work to run
+it is where the scheduler can hand the coordinator's core to someone else. The
+coordinator wakes the workers one at a time and stops at the first wake that
+keeps it longer than 100us; the first worker to arrive wakes whoever the batch
+still needs. A batch never runs on more threads than the JVM may use processors,
+so a `threadCount` above that leaves the extra workers parked rather than taking
+turns with the coordinator.
+
 Work is dispatched by index, with at most one queued runner per worker plus
 the coordinator. Runners claim the next index from the same batch, so cells and
 cluster slices stay available to every helper without allocating a lambda and
 queue node for each task. Nested dimension/region batches still share the pool,
 and a batch waits for every runner before returning or propagating a failure.
+
+**Filing on the pool.** Before an entity pass can be split, every entity is
+filed: whether it is pinned -- above all whether the chunks around it are
+loaded -- and how far it reaches, from its box and its follow range. That is a
+few hash lookups each, and over a millisecond of the level's own thread for
+fifteen hundred mobs: the largest serial part of a busy entity phase. The
+questions read only the entity and chunks nobody is changing, since no entity
+has ticked yet, so above 512 entities they are answered on the pool, and the
+entities are placed in the same order with the same spans, which gives the same
+cells. The in-game suite answers every one again on the level's thread and
+compares.
 
 The conflict graph stops scanning when an entity has reached the highest
 possible precedence, and declines immediately when the graph exceeds the useful
@@ -918,7 +1056,8 @@ entity or every loaded chunk to answer a question about a few of them.
   entity in the level to find the same few boats.
 - With `doMobSpawning` off, the mob census `tickChunks` takes over every entity
   is refreshed once a second rather than every tick: only the F3 screen and
-  `/debug` read it then. Turning the rule on restores the per-tick census.
+  `/debug` read it then. Turning the rule on restores the per-tick census, with
+  its per-entity lookups on the pool (see *Mob spawning*).
 - Entity tracking remembers, for the length of one walk, which chunks are in
   entity-ticking range, rather than asking the distance manager per entity.
 - On the client, a vanilla snowball's or egg's hit query skips other vanilla
@@ -957,11 +1096,26 @@ changes below, the column took a third less time than before in interleaved
 runs, about 25 ms per tick on a quiet machine; see
 [the round-two report](docs/threading-round-2026-09-22.md).
 
-**The chunk tick's two walks** are something the 1.21.1 line threads and this
-one has no need to: 1.21.1's chunk tick looks at every loaded chunk holder twice
-a tick, and 1.21.11's visits only the spawn candidates and entity-ticking chunks
-and broadcasts only the holders queued as changed. There is no
-`randomTicks.parallelChunkScan` here.
+**The chunk tick's walk.** 1.21.1's chunk tick looks at every loaded chunk
+holder twice a tick and sweeps them all again for saving; 26.2's visits only the
+spawn candidates and entity-ticking chunks, broadcasts only the holders queued as
+changed, and saves from a queue. What is left is the walk over the
+entity-ticking chunks, which looks each one's holder up in the visible map and
+asks it for its ticking chunk: two reads that nearly always miss the cache, for
+several hundred chunks per player, and on a quiet server about as much as the
+random ticks the walk leads to. The lookups now run on the pool, and the chunks
+are visited on the level-owning thread in the walk's own order. The first eight
+walks, and one a minute after that, are compared with the walk itself, so a mod
+that changes which chunks it visits keeps its walk.
+`randomTicks.parallelChunkScan` turns it off.
+
+**Lookup tickets.** A worker's chunk lookup that misses its own cache parks the
+one-tick ticket vanilla's lookup would have left on the chunk, and the level's
+thread adds it at the barrier. Several workers, pass after pass, park the same
+ticket, and adding one that went in since the last purge changes nothing --
+the list already holds that ticket, and adding it resets a countdown
+already reset -- so each one after the first is dropped. On a busy level the replay had
+been a sixteenth of the level's own thread ([report](docs/level-thread-2026-11-04.md)).
 
 On 1.21.11 the explosion work sits in `ServerExplosion`'s own steps:
 `calculateExplodedPositions` for the rays, `hurtEntities` for exposure -- which
@@ -1012,6 +1166,7 @@ live path, because `sendChanges` clears that flag and the loop asks again.
 
 [entities]
     enabled = true
+    fineGridMinEntities = 512        # from this many entities in a crowded level, nine passes of smaller cells
     threadedProjectileQueries = true # ordered target lists for threaded vanilla snowballs/eggs
     parallelExplosionRays = true     # cast an explosion's rays and exposure checks on the pool
     threadedEntityTracking = true    # work out tracked entities' packets on the pool
@@ -1084,6 +1239,11 @@ See the SpeeDeeEntity entry under Known limits.
 [randomTicks]
     enabled = true
     minChunks = 16
+    parallelChunkScan = true   # the chunk tick's walk over every simulated chunk, on the pool
+
+[spawning]                     # the spawner's questions on the pool; caps and spawns in vanilla's order
+    enabled = true
+    minChunks = 32
 
 [blockEntities]
     enabled = true
@@ -1230,6 +1390,57 @@ phases fall back to vanilla, where parallel was measured at 17x and 10x worse
 respectively. The same build still gets 13.4x on the entity phase with five
 thousand snowballs in it.
 
+On the bench's emptier `idle` scenario -- two players at vanilla's default view
+distance, a pen, a hopper ring and a farm each -- most of what was left of a
+quiet tick was walks over every loaded chunk, serial and none of it game logic.
+Those now run on the pool, and idle workers spin only as long as spinning has
+been paying: on 1.21.1 the tick is a quarter shorter than vanilla's (1.1.0's was
+5% shorter), and the whole server spends a quarter more CPU than vanilla's,
+down from a third. See [the quiet-server report](docs/quiet-servers-2026-10-20.md).
+
+On a busy machine, waking the workers had cost the server thread up to two or
+three milliseconds a batch. With that reined in, on four CPUs shared with other
+work the `idle` tick fell 12% and `quiet` 3%; on a machine with cores to spare
+the tick is unchanged. See [the light-load report](docs/light-loads-2026-11-03.md).
+
+### Against Async
+
+[Async](https://modrinth.com/mod/async) threads entities only, one task per
+entity. On the same bench, both at 8 threads and otherwise at their defaults
+(26.2 and 1.21.1 NeoForge, three repetitions, a busy machine):
+
+| | 26.2: Skein / Async | 1.21.1: Skein / Async |
+| --- | --- | --- |
+| `entities` (1440 animals) | 1.02 | 0.88 |
+| `mixed` (animals, hoppers, a farm, the nether) | **0.41** | **0.77** |
+| `quiet` | 1.00 | 1.21 |
+| `idle` | 0.81 | 0.96 |
+
+That's Skein's tick over Async's: about even on entities alone, and well ahead
+on a whole server, where Async leaves random ticks, block entities and the other
+dimensions serial. Async 0.2.0's lead on a quiet 1.21.1 server comes from its
+default of handing the chunk loop to its pool and not waiting for it. See [the
+comparison](docs/async-comparison-2026-10-23.md).
+
+### A server with spawning on
+
+Every scenario above runs with mob spawning off. On the bench's `spawning` --
+nine players on generated terrain at the default distance of 10, spawning on,
+nothing built -- the spawner was the largest thing left on the level-owning
+thread under Skein, 44% of its samples between the census, the walk to the
+chunks and the attempts. With its questions on the pool (see *Mob spawning*;
+three pairs each, against the build before):
+
+| `spawning` | vanilla | before | spawning on the pool | CPU, pair ratio |
+| --- | --- | --- | --- | --- |
+| 26.2 NeoForge | 48.6 ms | 24.0 ms | **16.6 ms** | 1.01 |
+| 1.21.1 NeoForge | 41.5 ms | 20.3 ms | **16.1 ms** | 1.05 |
+
+A tick a fifth to a quarter shorter, and the mobs counted afterwards matched
+vanilla's in every category. On the two-player `survival` server the tick is
+7% shorter on 26.2 and 15% on 1.21.1, for 1-2% more CPU. See [the spawning
+report](docs/spawning-2026-10-24.md).
+
 ### The autosave stall
 
 Same server, 1024 force-loaded chunks dirtied continuously, autosave timed
@@ -1288,7 +1499,10 @@ One cell is one task, run start to finish on one thread. There is no batching
 below that and no stealing inside it, so the number of things that can run at
 once is `cells per pass`, and cells come from *area* rather than from how much
 work is in them: roughly `loaded area / cell size^2`, split across four passes.
-Adding work to the same box adds no cells.
+Adding work to the same box adds no cells. A level with
+`entities.fineGridMinEntities` entities to place, crowded into a cell or two per
+thread, gets about twice as many, of a quarter the area, from the nine-grid split
+above.
 
 The pathological case is worth knowing precisely, so: primed TNT, summoned from
 a datapack function so the whole batch detonates on one tick, on a stone
@@ -1330,13 +1544,14 @@ Skein can only decide which threads run it.
 Everything else in the server tick was looked at. These are the ones that were
 left alone, with the reason:
 
-- **Mob spawning.** Vanilla interleaves it with random ticking in the same chunk
-  loop, so it was the obvious thing to take along, and it is the one that cannot
-  go. `NaturalSpawner.SpawnState` and `LocalMobCapCalculator` are running totals
-  over the whole level, read and written on every spawn attempt. Splitting them
-  means either locking the counters — serialising exactly the thing being
-  parallelised — or letting each thread work from a stale count, which changes
-  mob farm rates outright. It stays on the level-owning thread.
+- **The mob caps.** `NaturalSpawner.SpawnState` and `LocalMobCapCalculator` are
+  running totals over the whole level, read before every chunk's attempt and
+  raised by every spawn. Splitting them means either locking the counters —
+  serialising exactly the thing being parallelised — or letting each thread work
+  from a stale count, which changes mob farm rates outright. So every check
+  against them, and every spawn, stays on the level-owning thread in vanilla's
+  order; only the questions asked before them run on the pool (see *Mob
+  spawning*).
 
 - **Who sees which entity** (`TrackedEntity.updatePlayers`). It mutates the
   tracker's `seenBy` set, calls into player state and sends spawn packets, so it
@@ -1499,17 +1714,16 @@ Honest list, dimension threading first:
   across two hundred mixins, which is why Lithium gets a switch and this gets a
   patch. The general lesson still holds: a cache on a level-scoped object is a
   data race here, and the ones that hurt most are the ones that do not crash.
-- **Mods that assert the level ticks on the server thread.** Some chunk mods
-  ship C2ME's "async catchers": an injection at the head of
-  `ServerChunkCache.tick` that throws `ConcurrentModificationException("Async
-  ticking server chunk manager")` when the caller is not the thread the world
-  was loaded on. That check and this mod disagree about what is legitimate --
-  Skein's whole ownership model exists to replace exactly that identity test --
-  and the catcher wins, because it throws first. Every parallel dimension is
-  quarantined on its first tick. Either turn `dimensions.enabled = false`, or
-  use a compatibility bridge which verifies the worker owns that exact level
-  during the dimension phase. A worker's class alone does not establish
-  exclusive ownership: it can also be running an entity cell or save job.
+- **Mods that assert the level ticks on the server thread.** A check against
+  the level's own record of its thread, `Level.thread` or the chunk source's
+  `mainThread` -- the kind C2ME's "async catchers" make -- passes on a
+  dimension worker, because both name it for its tick (see "What other mods
+  see of a worker"). A check against the server's own thread does not: a mod
+  that throws on that from a level's tick drops the dimension back to serial
+  on its first tick, and `dimensions.enabled = false` is the way round it.
+  Inside an in-level pass the level's fields name only the thread coordinating
+  it, so such an assertion made from an entity's or a block entity's own tick
+  still fails on the pass's other workers.
 - **Ticks that reach into another dimension.** Vanilla does this in a few
   places and mods in more: an ender pearl thrown through a portal teleports its
   thrower from the pearl's dimension, a command block runs `execute in` or
@@ -1557,6 +1771,12 @@ The in-level phases, additionally:
 - **Spawning now runs before random ticking** rather than interleaved with it,
   chunk by chunk. A spawn attempt sees the world one tick before a block grown by
   a random tick in the same loop, instead of after it.
+- **A spawn attempt's questions are answered for the level as it was when the
+  loop began.** A block changed earlier in the same loop -- by a random tick where
+  that loop still random-ticks, or by another mod reacting to a spawn -- is seen
+  by a later chunk's attempt one tick later than in vanilla. A mob that has just
+  spawned is not: the checks against the entities around a mob are made at its
+  own turn, as in vanilla.
 - **Path invalidation is one pass late** for mobs in the same pass as the block
   that changed. See the navigation sweep above.
 - **`scheduledTicks` had a report against it**: a world containing 0-tick redstone
@@ -1608,7 +1828,7 @@ The in-level phases, additionally:
 ```
 
 Needs a Java 25 toolchain (Gradle 9.6 finds or downloads one) and produces
-`build/libs/skein-1.1.0-26.2-neoforge.jar`.
+`build/libs/skein-1.2.0-26.2-neoforge.jar`.
 
 Two scripts in `tools/` are for porting and release checks:
 

@@ -7,11 +7,13 @@
   "priority": 2000,
   "mixins": [
     "ChunkMapInvoker",
+    "ChunkSaveProbeMixin",
     "ChunkScanProbeMixin",
     "ConflictChunkMapMixin",
     "ConflictLoopMixin",
     "ConflictPacketMixin",
     "ConflictTrackingMixin",
+    "CreateFrequencyProbeMixin",
     "DemotionCactusMixin",
     "DemotionFurnaceMixin",
     "DemotionProbeMixin",

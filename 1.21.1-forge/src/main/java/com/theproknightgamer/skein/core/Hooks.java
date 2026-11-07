@@ -75,6 +75,7 @@ public final class Hooks {
         DIMENSIONS("dimension threading"),
         SCHEDULED_TICKS("parallel scheduled ticks"),
         RANDOM_TICKS("parallel random ticks"),
+        SPAWNING("parallel spawning"),
         ENTITIES("parallel entities"),
         BLOCK_ENTITIES("parallel block entities"),
         EXPLOSIONS("explosion optimisations"),
@@ -105,7 +106,7 @@ public final class Hooks {
     }
 
     private static final Set<Feature> IN_LEVEL_MEMBERS = Collections.unmodifiableSet(EnumSet.of(
-            Feature.SCHEDULED_TICKS, Feature.RANDOM_TICKS, Feature.ENTITIES, Feature.BLOCK_ENTITIES,
+            Feature.SCHEDULED_TICKS, Feature.RANDOM_TICKS, Feature.SPAWNING, Feature.ENTITIES, Feature.BLOCK_ENTITIES,
             Feature.EXPLOSIONS, Feature.EXPLOSION_RAYS, Feature.ENTITY_TRACKING, Feature.PROJECTILE_QUERIES,
             Feature.CHUNK_SCAN, Feature.PISTON_PUSHES));
 

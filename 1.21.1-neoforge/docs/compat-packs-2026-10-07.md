@@ -1,7 +1,7 @@
 # Running real modpacks -- 2026-10-07
 
 Everything before this round was tested against vanilla plus a handful of mods.
-This round ran two large CurseForge packs as dedicated servers, with and without
+This round ran two large modpacks as dedicated servers, with and without
 Skein, and fixed what broke. The same changes are in all eight lines.
 
 ## How
@@ -15,7 +15,7 @@ phases were forced on (`adaptive = false`) so they ran on everything.
 - **Create Chronicles: The Endventure** -- 1.21.1 NeoForge, 264 mods, Create 6.0.10
   and about 25 add-ons, Neruina, Cupboard, Create Big Cannons, Iron's Spellbooks,
   Lithium, nine dimensions. 17,246 blocks placed, 908 entities.
-- **Season-2_75** -- 1.20.1 Forge, 230 mods, Create 6.0.6, Twilight Forest, the
+- **A private 1.20.1 pack** -- 1.20.1 Forge, 230 mods, Create 6.0.6, Twilight Forest, the
   Aether, Dimensional Doors, Ice and Fire, Cupboard, Cerbon's API.
 
 Create itself was also read, decompiled, for state its block entities share
@@ -48,7 +48,7 @@ beyond a cell (a separate audit; findings below).
    worker that never came back, and a server stuck at the barrier. The set now
    holds a lock (`RplChunkManagerMixin`).
 
-4. **Skein crashed Season-2_75 at start.** Its block scan asks each block class
+4. **Skein crashed the 1.20.1 pack at start.** Its block scan asks each block class
    which class overrides `entityInside`; Java's reflection resolves every type in
    the class's method signatures, and a block of Cerbon's API names a client-only
    particle class. The `NoClassDefFoundError` was not caught and the server died.
@@ -110,7 +110,7 @@ Create Big Cannons and Sable; entity tracking to Sable), all four phases running
 950 error lines against 948 without Skein; the extra two are chain lightning
 (above), whose type was demoted after its first failure.
 
-Season-2_75, final jar: starts (it did not before), alive; 216 hooks, 0 missing, all
+The 1.20.1 pack, final jar: starts (it did not before), alive; 216 hooks, 0 missing, all
 four phases; the same placements and summons as without Skein; no Skein warnings.
 The only lines not in the plain run are the class loader's errors for the two
 Bosses of Mass Destruction blocks from item 4, each followed by Skein's line saying

@@ -68,9 +68,15 @@ final class CollisionVerification {
                 shulker.setNoAi(true);
                 add(level, shulker, made);
             }
+            // Twenty different items: a mod that merges items as they join
+            // (Staaaaaaaaaaaack) would otherwise fold them into one.
+            net.minecraft.world.item.Item[] kinds = {Items.STONE, Items.DIRT, Items.COBBLESTONE, Items.SAND,
+                    Items.GRAVEL, Items.OAK_LOG, Items.OAK_PLANKS, Items.STICK, Items.COAL, Items.IRON_INGOT,
+                    Items.GOLD_INGOT, Items.REDSTONE, Items.BONE, Items.STRING, Items.FEATHER, Items.FLINT,
+                    Items.WHEAT, Items.APPLE, Items.PAPER, Items.BOOK};
             for (int i = 0; i < 20; i++) {
                 ItemEntity item = new ItemEntity(level, base.getX() + .5, base.getY() + .2, base.getZ() + .5,
-                        new ItemStack(Items.STONE));
+                        new ItemStack(kinds[i]));
                 item.setNoGravity(true);
                 add(level, item, made);
                 if (i == 0) askers.add(item);

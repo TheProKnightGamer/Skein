@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Multithreaded server ticking for Minecraft</b><br>
-  Version 1.1.0 &middot; Forge and NeoForge &middot; 1.20.1, 1.21.1, 1.21.11 and 26.2 &middot; server-side only &middot; all rights reserved
+  Version 1.2.0 &middot; Forge and NeoForge &middot; 1.20.1, 1.21.1, 1.21.11 and 26.2 &middot; server-side only &middot; all rights reserved
 </p>
 
 ---
@@ -38,6 +38,23 @@ exactly where vanilla ends it. Players joining a server running Skein don't need
   short per-section list of the entities that can actually be collided with, and spreads a big push
   over the worker threads. The TNT still ends up exactly where vanilla puts it.
 
+## What's new in 1.2.0
+
+- **Mob spawning on the worker threads.** The spawner's questions (the nearest player, the biome's
+  and structures' mob lists, the placement and light checks) are asked for every chunk at once on
+  the pool. The level thread then spawns in vanilla's order, so the mob caps hold exactly.
+- **Quiet servers**: the walks over every loaded chunk, the save sweep and sorting entities into
+  cells run on the pool, and an idle worker waits for work a learned time instead of a fixed one.
+- **Small and shared hosts**: fewer thread wake-ups where other work competes for the cores.
+- **Busy and crowded levels**: the one-tick tickets chunk lookups leave go in once per purge, and a
+  level packed into a cell or two per thread is split over nine passes of smaller cells.
+- **Compatibility**: C2ME; Create's redstone links no longer wait on a rotation walk's lock (a
+  watchdog stall); mods that let items merge further than vanilla; dedicated servers whose mods
+  put a client-only class on the classpath ([pull request #1](https://github.com/TheProKnightGamer/Skein/pull/1));
+  with Async or DimThreads installed Skein switches itself off and says why.
+- New config keys `spawning.enabled`, `spawning.minChunks` and `entities.fineGridMinEntities`, and on
+  1.21.11 and 26.2 `randomTicks.parallelChunkScan`. Upgrading from 1.1.0 needs no config changes.
+
 ## What's new in 1.1.0
 
 - **Redstone in parallel, in vanilla's exact order**, on by default and timed both ways like the
@@ -58,7 +75,7 @@ the old default. Set it to `true` to run redstone in parallel.
 
 Each folder is a complete project for one Minecraft version and loader. They share the same
 features, commands and config keys, so a server can change version or loader and keep its config.
-New work lands in one folder first and is ported to the rest; as of 1.1.0 all eight carry the same
+New work lands in one folder first and is ported to the rest; as of 1.2.0 all eight carry the same
 work. Fixes for another mod apply where that mod exists for the version: Create on 1.20.1 and
 1.21.1 NeoForge, SuperChunk on 1.20.1, 1.21.1 NeoForge and 1.21.11 NeoForge, Alternate Current on
 NeoForge 1.21.1, 1.21.11 and 26.2.
@@ -100,10 +117,49 @@ from villagers no longer ticking serially, an adaptive governor that re-measures
 cheaper bookkeeping ([report](1.21.1-neoforge/docs/optimization-2026-10-09.md)). On a quiet
 server, Skein stays within run-to-run noise of vanilla, because phases that don't pay switch off.
 
+1.2.0 against 1.1.0 and vanilla on 1.21.1 NeoForge, run back to back in alternating order, three
+rounds each (median ms/tick; the machine had other work running, which slows vanilla's heaviest
+scenario most; [results](bench/results/1.21.1-neoforge-graph-2026-11-07.md)):
+
+| | vanilla | 1.1.0 | 1.2.0 | 1.2.0 vs vanilla | 1.2.0 vs 1.1.0 |
+|---|---|---|---|---|---|
+| 5,760 penned animals, a farm, hopper rings and a busy Nether | 82.8 | 28.6 | 26.4 | **3.1x** | -6% |
+| 1,440 penned animals, a farm, hopper rings and a busy Nether | 32.1 | 12.0 | 10.4 | **3.1x** | -13% |
+| 1,440 animals and villagers in 144 pens | 19.2 | 8.3 | 7.6 | **2.5x** | -8% |
+| farmland at `randomTickSpeed 80` | 10.2 | 4.5 | 3.8 | **2.7x** | -16% |
+| 576 hoppers moving 9,216 items | 3.6 | 2.8 | 2.4 | **1.5x** | -14% |
+| nine players spread over generated terrain, spawning on | 30.6 | 18.7 | 13.4 | **2.3x** | -32% |
+| two players on generated terrain, spawning on | 8.6 | 6.2 | 5.1 | **1.7x** | -16% |
+
+**Small and shared hosts.** On a machine with other work to run, waking the worker threads had
+cost the server thread up to two or three milliseconds a batch. The server thread now stops waking
+at the first slow wake and leaves the rest to the first worker that arrives, never runs a batch on
+more threads than the JVM has processors, and ticks idle dimensions in turn instead of handing them
+to a worker. On four CPUs shared with other work, a two-player server's tick fell 12% and a
+nine-player one's 3%; with cores to spare nothing changed
+([report](1.21.1-neoforge/docs/light-loads-2026-11-03.md)).
+
+**Busy levels.** Where the level's own thread sets the tick, a sixteenth of it had gone to adding
+the one-tick chunk tickets the workers' lookups parked, most of them repeats of a ticket already
+added that tick. Each now goes in once; the rest changed nothing in vanilla. On the busiest bench
+scenario the tick fell 8% for 7% less CPU
+([report](1.21.1-neoforge/docs/level-thread-2026-11-04.md)).
+
+**Crowded levels.** On a level of 5,760 penned animals (vanilla: 70 ms a tick), Skein's entity
+passes each waited on their busiest cell, so sixteen workers were no faster than eight. A level with
+512 or more entities, crowded into fewer than two cells for each thread, now splits them over nine
+passes of quarter-size cells instead of four, with the same safety margin between the cells of a
+pass: 7.5% shorter ticks for 3% less CPU. A level whose mobs are spread around scattered players has
+cells to spare and keeps the four passes
+([report](1.21.1-neoforge/docs/fine-grid-2026-11-05.md)).
+
 **TNT cannons** (Orbital Skybender, 26.2 NeoForge, a 30,660-TNT payload): release 1.0.1 averaged
 288 ms/tick with 1.5-second spikes and built only 38% of the payload in nine minutes; with 1.1.0's
 TNT work it builds all of it at 54 ms/tick, and its biggest pushes went from 1.2 seconds to under 0.1
-([report](26.2-neoforge/docs/tnt-cannons-2026-10-10.md)).
+([report](26.2-neoforge/docs/tnt-cannons-2026-10-10.md)). A repeating command block summoning 62
+TNT a tick that each explode at once (Orbital Strike Cannon's size-1 stab, 1.21.1 NeoForge): vanilla
+29.0 ms/tick, 1.2.0 6.7 ms (**4.3x**)
+([results](bench/results/1.21.1-neoforge-stab-2026-11-07.md)).
 
 ## Correctness
 
@@ -143,8 +199,17 @@ fixes for specific mods load only when that mod is installed. Tested with:
   **Neruina**, **Cupboard**, **Ritchie's Projectile Library**, **Iron's Spellbooks**, **SuperChunk**,
   **SpeeDeeEntity**, **Carpet** and **WorldEdit**, and **Alternate Current** on NeoForge 1.21.1,
   1.21.11 and 26.2.
-- Two large CurseForge packs, run with every modded block placed and every modded entity summoned:
-  Create Chronicles (264 mods, 1.21.1) and Season-2_75 (230 mods, 1.20.1).
+- **Optimisation mods**: ModernFix, FerriteCore, C2ME, ScalableLux, Noisium, Clumps, FastSuite,
+  FastFurnace, FastWorkbench, AI Improvements, Let Me Despawn, Get It Together, Drops!,
+  Staaaaaaaaaaaack, Async Locator, Fast Async World Save, Better Chunk Loading, Smooth Chunk, Chunk
+  Sending, FastLeafDecay, Leaves Be Gone, Structure Layout Optimizer, Smooth Boot, Recipe Essentials,
+  Connectivity, Packet Fixer, spark and Chunky, with every phase running in parallel
+  ([report](1.21.1-neoforge/docs/optimization-mods-2026-10-27.md)). Where a mod lets dropped items
+  merge further than vanilla, an item's reach in a parallel pass follows that mod's setting.
+- **Async** and **DimThreads** thread the same work their own way. With either installed, Skein
+  switches itself off and says why in the log and in `/skein status`; use one or the other.
+- Two large modpacks, run with every modded block placed and every modded entity summoned:
+  Create Chronicles (264 mods, 1.21.1) and a private 230-mod 1.20.1 Forge pack.
 
 Mods that keep their own unsynchronised per-level state are the one thing Skein can't detect. If a
 modded machine misbehaves, add its block entity to `blockEntities.blacklist`, or turn that phase off.

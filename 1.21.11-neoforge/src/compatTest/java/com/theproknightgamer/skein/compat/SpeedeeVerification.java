@@ -3,6 +3,7 @@ package com.theproknightgamer.skein.compat;
 import com.theproknightgamer.skein.Skein;
 import com.theproknightgamer.skein.SkeinConfig;
 import com.theproknightgamer.skein.core.DimensionTicker;
+import com.theproknightgamer.skein.core.EntityTicker;
 import com.theproknightgamer.skein.core.DeferredBuffer;
 import com.theproknightgamer.skein.core.SpeeDeeCompat;
 import com.theproknightgamer.skein.core.TickContext;
@@ -51,6 +52,8 @@ public final class SpeedeeVerification {
     private static int warmup;
     private static int[] firstTick;
     private static long parallelTicks;
+    private static int inTurnTicks;
+    private static long fineGridBefore;
     private static long gridTicks;
     private static long clusterTicks;
     private static boolean indexed;
@@ -92,6 +95,8 @@ public final class SpeedeeVerification {
             LookupVerification.run(level);
             GovernorVerification.run(level);
             TrackingVerification.start(server, level);
+            TickingWalkVerification.start();
+            FilingVerification.start();
             if (Boolean.getBoolean("skein.test.orbital")) {
                 check(SkeinConfig.Live.useAllCpuThreads, "all-CPU config did not load");
                 int expected = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
@@ -104,7 +109,13 @@ public final class SpeedeeVerification {
                 finish(server, "optional mod absent");
                 return;
             }
-            collide = Class.forName(OFEM + "OFEMUtil").getMethod("collide", Entity.class, Vec3.class);
+            // Builds since 2026-10-18 take the box to collide with as well.
+            try {
+                collide = Class.forName(OFEM + "OFEMUtil").getMethod("collide", Entity.class,
+                        net.minecraft.world.phys.AABB.class, Vec3.class);
+            } catch (NoSuchMethodException older) {
+                collide = Class.forName(OFEM + "OFEMUtil").getMethod("collide", Entity.class, Vec3.class);
+            }
             mapField = Class.forName(OFEM + "TickCache").getField("map");
             level.getChunk(0, 0);
             level.setChunkForced(0, 0, true);
@@ -206,7 +217,9 @@ public final class SpeedeeVerification {
     }
 
     private static Vec3 collision(Entity entity, Vec3 delta) throws Exception {
-        return (Vec3) collide.invoke(null, entity, delta);
+        return (Vec3) (collide.getParameterCount() == 3
+                ? collide.invoke(null, entity, entity.getBoundingBox(), delta)
+                : collide.invoke(null, entity, delta));
     }
 
     private static void blockChanges(ServerLevel level) throws Exception {
@@ -299,6 +312,11 @@ public final class SpeedeeVerification {
         TrackingVerification.beforeTick();
         // Exercise both schedulers, and both collision paths in each scheduler.
         SkeinConfig.Live.clusterEntities = ticks < 50;
+        // And both ways of ticking the dimensions: side by side, and in turn.
+        DimensionTicker.forceInTurn = (ticks & 4) != 0;
+        // And the entities on the three-offset grid eight ticks in sixteen.
+        if (ticks == 0) fineGridBefore = EntityTicker.fineGridTicks();
+        EntityTicker.forceFineGrid = (ticks & 8) != 0;
         for (int i = 0; i < moving.size(); i++) {
             ItemEntity entity = moving.get(i);
             entity.setPos(stressX(i), stressY(i), 64);
@@ -322,6 +340,7 @@ public final class SpeedeeVerification {
         if (grid) gridTicks++;
         if (cluster) clusterTicks++;
         if (grid || cluster) parallelTicks++;
+        if (DimensionTicker.inTurn()) inTurnTicks++;
         if (ticks % 25 == 0) {
             Skein.LOGGER.info("SpeeDee stress frame {}: {} parallel entities, {} cluster entities, item tickCount {}, position {}",
                     ticks, TickMetrics.of(TickMetrics.Phase.ENTITIES).parallel(), TickMetrics.clusterEntities(),
@@ -329,6 +348,12 @@ public final class SpeedeeVerification {
         }
         if (++ticks < 100) return;
         check(gridTicks >= 45 && clusterTicks >= 40, "stress fixture did not exercise both parallel schedulers");
+        check(inTurnTicks >= 40 && inTurnTicks <= ticks - 40, "dimensions ticked in turn " + inTurnTicks + " of "
+                + ticks + " ticks");
+        DimensionTicker.forceInTurn = false;
+        EntityTicker.forceFineGrid = false;
+        long fineGrid = EntityTicker.fineGridTicks() - fineGridBefore;
+        check(fineGrid >= 40, "entities were placed on the three-offset grid in " + fineGrid + " level ticks");
         for (int i = 0; i < moving.size(); i++) {
             ItemEntity entity = moving.get(i);
             check(!entity.isRemoved(), "stress entity disappeared");
@@ -336,7 +361,8 @@ public final class SpeedeeVerification {
             entity.discard();
         }
         moving.clear();
-        String scanned = TrackingVerification.verify(event.getServer());
+        String scanned = TrackingVerification.verify(event.getServer()) + "; " + TickingWalkVerification.verify()
+                + "; " + FilingVerification.verify();
         finish(event.getServer(), (indexed ? "indexed" : "legacy") + " cache; concurrent rehash; tick/dimension/block invalidation; "
                 + parallelTicks + " parallel ticks (" + clusterTicks + " cluster, " + gridTicks + " grid) with 512 moving entities; "
                 + scanned);

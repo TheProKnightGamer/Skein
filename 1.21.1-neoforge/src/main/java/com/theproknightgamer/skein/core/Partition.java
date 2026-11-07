@@ -12,7 +12,8 @@ import java.util.List;
 
 /**
  * A reusable split of one level's work into cells that are safe to run at the
- * same time, grouped into the four passes of {@link Grid}.
+ * same time, grouped into the passes of {@link Grid}: four, or nine for a grid
+ * of three offsets.
  *
  * <p>The same shape serves entities, random-ticked chunks and block entities:
  * each of them is a pile of things at known positions, and each of them needs
@@ -50,10 +51,10 @@ import java.util.List;
  */
 public final class Partition<T> {
 
-    /** The grid's four passes, then the wide grid's four. */
-    public static final int PASSES = 8;
+    /** Room for the grid's passes (four or nine), then the wide grid's from {@link #WIDE_PASS}. */
+    public static final int PASSES = 18;
     /** The first pass of the wide grid. */
-    public static final int WIDE_PASS = 4;
+    public static final int WIDE_PASS = 9;
     /** Fewer wide members than this are not worth four more barriers; they run serially. */
     static final int MIN_WIDE = 8;
     /** The widest the wide grid's cells may be, in cells of the ordinary grid. */
@@ -91,6 +92,14 @@ public final class Partition<T> {
 
     private Grid grid = new Grid(128, 32);
     private Grid wideGrid = new Grid(256, 32);
+    /**
+     * What the entity phase keeps here about its grid: {@link #measureCrowding} on
+     * the ordinary grid, smoothed, whether the next tick goes on a finer grid, and
+     * the ticks on the finer one since the ordinary one was last measured.
+     */
+    private double crowding;
+    private boolean crowded;
+    private int crowdedTicks;
 
     public Partition() {
         for (int i = 0; i < PASSES; i++) {
@@ -138,8 +147,8 @@ public final class Partition<T> {
             this.wide.add(item);
             return;
         }
-        long key = ChunkPos.asLong((int) (cellX >> 1), (int) (cellZ >> 1));
-        cellFor(Grid.pass((int) (cellX & 1), (int) (cellZ & 1)), key).items.add(item);
+        long key = ChunkPos.asLong((int) (cellX >> 2), (int) (cellZ >> 2));
+        cellFor(this.grid.pass((int) (cellX & 3), (int) (cellZ & 3)), key).items.add(item);
     }
 
     /**
@@ -158,7 +167,7 @@ public final class Partition<T> {
         // Admit only what the ordinary grid could hold somewhere (see the class
         // comment), compacting in place; the rest keeps to the serial set. The
         // comparison is written so that a NaN width is refused too.
-        double admit = this.grid.regionBlocks() - 2.0 * this.grid.margin();
+        double admit = this.grid.wideAdmit();
         int count = 0;
         for (int i = 0; i < total; i++) {
             int from = i * 4;
@@ -187,10 +196,15 @@ public final class Partition<T> {
         double width = this.wideWidths[(count - 1) * 7 / 8];
         // Per axis, a span is interior to one of the two offsets everywhere once
         // the cell is four margins plus twice its width; in whole pairs of chunks,
-        // so the shifted offset still falls on a chunk border.
+        // so the shifted offset still falls on a chunk border. Two offsets even
+        // under a three-offset grid: a wide member's tick is several of an
+        // ordinary one's, and nine passes of a few villagers each wait on nine
+        // busiest cells instead of four. At most the configured grid's
+        // MAX_WIDE_REGIONS cells.
         int margin = this.grid.margin();
         double needed = 4.0 * margin + 2.0 * width;
-        int limit = this.grid.regionBlocks() * MAX_WIDE_REGIONS;
+        double configured = this.grid.wideAdmit() + 2.0 * margin;
+        int limit = 32 * (int) Math.floor(configured * MAX_WIDE_REGIONS / 32);
         int blocks = needed >= limit ? limit : Math.min(limit, 32 * (int) Math.ceil(needed / 32.0));
         blocks = Math.max(blocks, this.grid.regionBlocks() + 32);
         if (this.wideGrid.regionBlocks() != blocks || this.wideGrid.margin() != margin) {
@@ -205,8 +219,8 @@ public final class Partition<T> {
                 this.serial.add(item);
                 continue;
             }
-            long key = ChunkPos.asLong((int) (cellX >> 1), (int) (cellZ >> 1));
-            cellFor(WIDE_PASS + Grid.pass((int) (cellX & 1), (int) (cellZ & 1)), key).items.add(item);
+            long key = ChunkPos.asLong((int) (cellX >> 2), (int) (cellZ >> 2));
+            cellFor(WIDE_PASS + this.wideGrid.pass((int) (cellX & 3), (int) (cellZ & 3)), key).items.add(item);
         }
         this.wide.clear();
     }
@@ -251,6 +265,72 @@ public final class Partition<T> {
             }
         }
         return parallel;
+    }
+
+    /** The grid this tick's members are placed on. */
+    public Grid grid() {
+        return this.grid;
+    }
+
+    /**
+     * How many cells each of {@code threads} has to claim in this grid's ordinary
+     * passes, counting cells by their share of the work: a pass of {@code n}
+     * members whose cells hold {@code s_i} has {@code n^2 / sum(s_i^2)} -- as many as
+     * it holds when they are even, about one when a single cell holds most of it.
+     * Averaged over the passes by their members, and smoothed over the ticks
+     * measured, for {@link #crowding()}. The pool claims cells as threads come
+     * free, so a thread that is slower -- a shared or an efficiency core -- takes
+     * fewer of them; with a cell or two each it cannot, and the pass waits on
+     * whichever large cell drew a slow one. Members stand in for work.
+     */
+    public double measureCrowding(int threads) {
+        double weighted = 0.0;
+        long members = 0;
+        for (int pass = 0; pass < this.grid.passes(); pass++) {
+            List<Cell<T>> cells = this.passes.get(pass);
+            if (cells.isEmpty()) {
+                continue;
+            }
+            long total = 0;
+            double squares = 0.0;
+            for (Cell<T> cell : cells) {
+                int size = cell.items.size();
+                total += size;
+                squares += (double) size * size;
+            }
+            if (total == 0) {
+                continue;
+            }
+            weighted += total * ((double) total * total / squares);
+            members += total;
+        }
+        if (members == 0) {
+            return this.crowding;
+        }
+        double perThread = weighted / members / Math.max(1, threads);
+        this.crowding = this.crowding == 0.0 ? perThread : this.crowding + 0.1 * (perThread - this.crowding);
+        return perThread;
+    }
+
+    public double crowding() {
+        return this.crowding;
+    }
+
+    public boolean crowded() {
+        return this.crowded;
+    }
+
+    public void crowded(boolean crowded) {
+        this.crowded = crowded;
+    }
+
+    /** Counts a tick on the finer grid; true when it is time to measure the ordinary one again. */
+    public boolean remeasure(int every) {
+        if (++this.crowdedTicks < every) {
+            return false;
+        }
+        this.crowdedTicks = 0;
+        return true;
     }
 
     /** Moves a whole pass into the serial set, for when it is too small to be worth a barrier. */
