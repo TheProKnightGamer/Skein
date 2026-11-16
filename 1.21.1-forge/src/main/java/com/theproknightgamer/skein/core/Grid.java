@@ -132,6 +132,19 @@ public final class Grid {
         return NO_CELL;
     }
 
+    /**
+     * Where the interior of a cell begins along one axis: the least a span filed
+     * in cell {@code cell} of offset {@code offset} can start at.
+     */
+    public int interiorMin(int offset, int cell) {
+        return offset * this.step + cell * this.regionBlocks + this.margin;
+    }
+
+    /** Where that interior ends: the most such a span can reach. */
+    public int interiorMax(int offset, int cell) {
+        return offset * this.step + (cell + 1) * this.regionBlocks - this.margin;
+    }
+
     /** The cell index along one axis, for a span already known to be interior. */
     public int cell(double min, int axis) {
         return (int) Math.floor((min - axis * this.step) / this.regionBlocks);

@@ -87,6 +87,10 @@ final class LoadedAround {
         for (int i = 0; i < items.size(); i++) {
             T item = items.get(i);
             net.minecraft.core.BlockPos pos = position.apply(item);
+            if (SableCompat.active() && SableCompat.pinsBlock(level, pos, Math.max(0, reach.applyAsInt(item)))) {
+                // On a Sable sub-level or beside one: the level's thread, as for a chunk not loaded.
+                return false;
+            }
             int margin = (Math.max(0, reach.applyAsInt(item)) + 15) >> 4;
             // Neighbours in a group are usually filed one after another.
             long chunk = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
@@ -104,6 +108,7 @@ final class LoadedAround {
 
     /** Starts the check for one phase of {@code level}. */
     static void beginTicks(ServerLevel level) {
+        SableCompat.begin(level);
         for (Answers answers : TICK_ANSWERS.get()) {
             if (answers != null) {
                 answers.level = level;

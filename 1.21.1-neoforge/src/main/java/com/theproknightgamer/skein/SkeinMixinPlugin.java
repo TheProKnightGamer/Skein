@@ -104,6 +104,10 @@ public final class SkeinMixinPlugin implements IMixinConfigPlugin {
             mixins.add("compat.AlternateCurrentLevelMixin");
             mixins.add("compat.AlternateCurrentServerAccessor");
         }
+        // One collision scratch object per level, written by every entity move.
+        if (installed("sable") && containsClass("sable", "dev/ryanhcode/sable/api/math/LevelReusedVectors.class")) {
+            mixins.add("compat.SableLevelMixin");
+        }
         // A static map of entities a spell just hit, filled from spell ticks.
         if (installed("irons_spellbooks")) {
             mixins.add("compat.IronsKnockbackMixin");

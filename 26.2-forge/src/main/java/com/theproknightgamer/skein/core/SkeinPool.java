@@ -2,6 +2,9 @@ package com.theproknightgamer.skein.core;
 
 import com.theproknightgamer.skein.Skein;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
@@ -53,6 +56,11 @@ import java.util.function.IntConsumer;
  * which the workers did while it was still waking them, and two to six of the
  * seven found the batch already finished when they arrived. Now one slow wake
  * is the most a batch costs the coordinator.
+ *
+ * <p>A batch may also be a {@link Graph}: tasks that each wait on some of the
+ * others, where a plain batch run pass after pass would wait at every pass for
+ * its slowest task while the rest of the pool stood idle. See
+ * {@link #invokeGraph}.
  */
 public final class SkeinPool {
     /**
@@ -102,21 +110,34 @@ public final class SkeinPool {
         final int count;
         final int runners;
         final IntConsumer action;
+        /** The tasks' order, for a batch whose tasks wait on one another; null for a plain one. */
+        final Graph graph;
         private Throwable failure;
         /** Whether a worker has woken the others yet; see {@link #recruit}. A race wakes a worker or two more. */
         private volatile boolean recruited;
 
         Batch(int count, int runners, IntConsumer action, Thread waiter) {
+            this(count, runners, action, waiter, null);
+        }
+
+        Batch(int count, int runners, IntConsumer action, Thread waiter, Graph graph) {
             this.outstanding = new AtomicInteger(runners);
             this.count = count;
             this.runners = runners;
             this.action = action;
             this.waiter = waiter;
+            this.graph = graph;
+            // A graph calls its own helpers as its tasks become ready.
+            this.recruited = graph != null;
         }
 
         @Override
         public void run() {
             try {
+                if (this.graph != null) {
+                    this.graph.work(this, false);
+                    return;
+                }
                 for (int index; (index = this.next.getAndIncrement()) < this.count;) {
                     try {
                         this.action.accept(index);
@@ -150,6 +171,261 @@ public final class SkeinPool {
                 // to read the counter anyway, and the permit would only be
                 // swallowed by the next barrier's first park.
                 LockSupport.unpark(this.waiter);
+            }
+        }
+    }
+
+    /**
+     * Tasks that wait on one another: which must finish before which may start.
+     *
+     * <p>The caller fills one in -- {@link #begin}, then an {@link #edge} for
+     * every pair that may not overlap -- and hands it to {@link #invokeGraph},
+     * and may fill the same object in again for the next run; nothing is
+     * allocated once its arrays have grown to the work. An edge always runs from
+     * a lower index to a higher one, so the indices are a valid order by
+     * themselves, and they are the priority too: of the tasks that are ready, a
+     * runner takes the lowest.
+     *
+     * <p>What is ready is a bitmap, claimed with a compare-and-set; what a task
+     * still waits on is a counter each of its predecessors decrements as it
+     * finishes. Both are published by those atomic writes, so a task starts
+     * having seen everything its predecessors wrote.
+     */
+    public static final class Graph {
+        private static final VarHandle LONGS = MethodHandles.arrayElementVarHandle(long[].class);
+        private static final VarHandle INTS = MethodHandles.arrayElementVarHandle(int[].class);
+
+        private int count;
+        private int[] edgeFrom = new int[256];
+        private int[] edgeTo = new int[256];
+        private int edges;
+        /** Per task, how many tasks it still waits on; counted down as they finish. */
+        private int[] waiting = new int[64];
+        /** Each task's successors: {@code successors[successorStart[i] .. successorStart[i + 1])}. */
+        private int[] successorStart = new int[65];
+        private int[] successors = new int[256];
+        private int[] cursor = new int[64];
+        /** One bit per task that may start and has not been claimed. */
+        private long[] ready = new long[1];
+        /** Tasks not yet finished. */
+        private final AtomicInteger remaining = new AtomicInteger();
+        /** Runners looking for a task and finding none; a task made ready needs no new runner while one is. */
+        private final AtomicInteger idle = new AtomicInteger();
+        /** Whether the coordinator is parked for want of a ready task, and so worth an unpark. */
+        private volatile boolean coordinatorWaiting;
+        private SkeinPool pool;
+        private int maxRunners;
+
+        /** Starts over with {@code count} tasks and no edges. */
+        public void begin(int count) {
+            if (count < 0) {
+                throw new IllegalArgumentException("Negative task count");
+            }
+            this.count = count;
+            this.edges = 0;
+        }
+
+        public int count() {
+            return this.count;
+        }
+
+        /** {@code after} may not start until {@code before} has finished. */
+        public void edge(int before, int after) {
+            if (before < 0 || before >= after || after >= this.count) {
+                throw new IllegalArgumentException("Edge " + before + " -> " + after + " of " + this.count);
+            }
+            if (this.edges == this.edgeFrom.length) {
+                this.edgeFrom = Arrays.copyOf(this.edgeFrom, this.edges * 2);
+                this.edgeTo = Arrays.copyOf(this.edgeTo, this.edges * 2);
+            }
+            this.edgeFrom[this.edges] = before;
+            this.edgeTo[this.edges] = after;
+            this.edges++;
+        }
+
+        public int edges() {
+            return this.edges;
+        }
+
+        /** The task edge {@code edge} runs from, and the one it runs to; for checking a graph. */
+        int edgeFrom(int edge) {
+            return this.edgeFrom[edge];
+        }
+
+        int edgeTo(int edge) {
+            return this.edgeTo[edge];
+        }
+
+        /** Turns the edges into per-task lists and counters, and marks what can start at once. */
+        private int open(SkeinPool pool, int maxRunners) {
+            int n = this.count;
+            if (this.waiting.length < n) {
+                this.waiting = new int[Math.max(n, this.waiting.length * 2)];
+                this.successorStart = new int[this.waiting.length + 1];
+                this.cursor = new int[this.waiting.length];
+            }
+            if (this.successors.length < this.edges) {
+                this.successors = new int[Math.max(this.edges, this.successors.length * 2)];
+            }
+            int words = (n + 63) >>> 6;
+            if (this.ready.length < words) {
+                this.ready = new long[Math.max(words, this.ready.length * 2)];
+            }
+            Arrays.fill(this.waiting, 0, n, 0);
+            Arrays.fill(this.successorStart, 0, n + 1, 0);
+            for (int e = 0; e < this.edges; e++) {
+                this.successorStart[this.edgeFrom[e] + 1]++;
+                this.waiting[this.edgeTo[e]]++;
+            }
+            // successorStart[i] becomes where i's successors begin, successorStart[n] the edge count.
+            for (int i = 0; i < n; i++) {
+                this.successorStart[i + 1] += this.successorStart[i];
+            }
+            System.arraycopy(this.successorStart, 0, this.cursor, 0, n);
+            for (int e = 0; e < this.edges; e++) {
+                this.successors[this.cursor[this.edgeFrom[e]]++] = this.edgeTo[e];
+            }
+            Arrays.fill(this.ready, 0, this.ready.length, 0L);
+            int open = 0;
+            for (int i = 0; i < n; i++) {
+                if (this.waiting[i] == 0) {
+                    this.ready[i >>> 6] |= 1L << i;
+                    open++;
+                }
+            }
+            this.idle.set(0);
+            this.pool = pool;
+            this.maxRunners = maxRunners;
+            // Last: this publishes everything above to the runners.
+            this.remaining.set(n);
+            return open;
+        }
+
+        /** Claims the lowest task that is ready, or -1. */
+        private int poll() {
+            long[] ready = this.ready;
+            for (int word = 0, words = (this.count + 63) >>> 6; word < words; word++) {
+                for (long bits = (long) LONGS.getVolatile(ready, word); bits != 0L;
+                     bits = (long) LONGS.getVolatile(ready, word)) {
+                    long bit = Long.lowestOneBit(bits);
+                    if (LONGS.compareAndSet(ready, word, bits, bits & ~bit)) {
+                        return (word << 6) + Long.numberOfTrailingZeros(bit);
+                    }
+                }
+            }
+            return -1;
+        }
+
+        /** How many tasks are ready and unclaimed. */
+        private int open() {
+            int open = 0;
+            for (int word = 0, words = (this.count + 63) >>> 6; word < words; word++) {
+                open += Long.bitCount((long) LONGS.getVolatile(this.ready, word));
+            }
+            return open;
+        }
+
+        /**
+         * One runner's part of the graph: take what is ready until nothing is,
+         * or, for the coordinator, until every task has finished.
+         *
+         * <p>A worker that finds nothing ready -- everything left waits on a task
+         * some other runner holds -- looks a little longer and then leaves, back
+         * to the pool, where another level's batch may want it; {@link #finish}
+         * calls a runner back for every task it makes ready that nobody is
+         * looking for. The coordinator has nowhere else to be, and waits.
+         */
+        void work(Batch batch, boolean coordinator) {
+            int spins = 0;
+            boolean looking = false;
+            long opened = 0L;
+            boolean reported = false;
+            while (this.remaining.get() > 0) {
+                int task = poll();
+                if (task < 0) {
+                    if (!looking) {
+                        looking = true;
+                        this.idle.incrementAndGet();
+                    }
+                    if (++spins < SPINS) {
+                        Thread.onSpinWait();
+                        continue;
+                    }
+                    // Counted out before the last look: whoever makes a task
+                    // ready after it sees nobody looking and calls a runner.
+                    looking = false;
+                    this.idle.decrementAndGet();
+                    task = poll();
+                    if (task < 0) {
+                        if (!coordinator) {
+                            return;
+                        }
+                        this.coordinatorWaiting = true;
+                        // Looked once more with the flag up: a task made ready before it is not waited out.
+                        task = poll();
+                        if (task < 0 && this.remaining.get() > 0) {
+                            LockSupport.parkNanos(this, 50_000L);
+                        }
+                        this.coordinatorWaiting = false;
+                        if (task >= 0) {
+                            spins = 0;
+                            opened = 0L;
+                            run(batch, task);
+                            continue;
+                        }
+                        if (opened == 0L) {
+                            opened = System.nanoTime();
+                        } else if (!reported && System.nanoTime() - opened > STALL_NANOS) {
+                            reported = true;
+                            this.pool.reportStall(batch.outstanding.get());
+                        }
+                        continue;
+                    }
+                } else if (looking) {
+                    looking = false;
+                    this.idle.decrementAndGet();
+                }
+                spins = 0;
+                opened = 0L;
+                run(batch, task);
+            }
+            if (looking) {
+                this.idle.decrementAndGet();
+            }
+        }
+
+        private void run(Batch batch, int task) {
+            try {
+                batch.action.accept(task);
+            } catch (Throwable error) {
+                // What waits on this task must still be let go, or the barrier never closes.
+                batch.failed(error);
+            }
+            finish(batch, task);
+        }
+
+        /** Lets go of what waited on {@code task}, and calls a runner for each one nobody is free to take. */
+        private void finish(Batch batch, int task) {
+            int made = 0;
+            for (int at = this.successorStart[task], end = this.successorStart[task + 1]; at < end; at++) {
+                int next = this.successors[at];
+                if ((int) INTS.getAndAdd(this.waiting, next, -1) == 1) {
+                    LONGS.getAndBitwiseOr(this.ready, next >>> 6, 1L << next);
+                    made++;
+                }
+            }
+            // This runner takes one itself, and each runner already looking takes one.
+            for (int spare = made - 1 - this.idle.get(); spare > 0; spare--) {
+                if (!this.pool.call(batch, this.maxRunners)) {
+                    // Every runner it may have is out; the coordinator may be the one waiting.
+                    if (this.coordinatorWaiting) {
+                        LockSupport.unpark(batch.waiter);
+                    }
+                    break;
+                }
+            }
+            if (this.remaining.decrementAndGet() == 0 && this.coordinatorWaiting) {
+                LockSupport.unpark(batch.waiter);
             }
         }
     }
@@ -321,10 +597,17 @@ public final class SkeinPool {
             }
         }
         batch.run();
+        await(batch);
+    }
 
-        // Every index is claimed now, so a runner of this batch still in the
-        // queue has nothing left to do: take them all back and count them out
-        // in one sweep. Runners are only queued above, so none can appear later.
+    /**
+     * The end of a batch, on its coordinator: every task is claimed -- for a
+     * graph, finished -- so the runners still out are the ones on other threads.
+     */
+    private void await(Batch batch) {
+        // A runner of this batch still in the queue has nothing left to do:
+        // take them all back and count them out in one sweep. Runners are only
+        // queued before this point, so none can appear later.
         while (this.queue.remove(batch)) {
             batch.finished();
         }
@@ -347,6 +630,79 @@ public final class SkeinPool {
             }
         }
         batch.rethrowFailure();
+    }
+
+    /**
+     * Runs every task of {@code graph}, each once all the tasks it waits on
+     * have finished, and returns once all of them have.
+     *
+     * <p>For work split into passes where a task of one pass conflicts with only
+     * a few tasks of the passes before it. Run as one batch per pass, every pass
+     * waits for its slowest task -- one large cell, or any cell on a thread the
+     * machine took away for a moment -- with the rest of the pool idle; measured
+     * on a crowded level, the passes of an entity phase took 13 ms where their
+     * work spread over the pool was 8, and under other load on the machine 20
+     * where it was 12. Here a task starts as soon as the ones it actually
+     * conflicts with are done, whatever pass they were in, so one slow task
+     * holds back its neighbours and nobody else.
+     *
+     * <p>As with {@link #invokeAll}, the caller takes part, a task that throws
+     * does not stop the rest, and the first failure is rethrown at the end.
+     */
+    public void invokeGraph(Graph graph, IntConsumer action) {
+        int count = graph.count();
+        if (count == 0) {
+            return;
+        }
+        int open = graph.open(this, Math.min(count, this.maxRunners));
+        if (open == 0) {
+            throw new IllegalStateException("No task of the graph can start");
+        }
+        int runners = Math.min(open, this.maxRunners);
+        Batch batch = new Batch(count, runners, action, Thread.currentThread(), graph);
+        for (int i = 1; i < runners; i++) {
+            this.queue.add(batch);
+        }
+        if (runners > 1) {
+            long waking = wakeUntilSlow(batch);
+            if (waking >= 0) {
+                long average = this.wakeNanos;
+                this.wakeNanos = average == 0 ? Math.max(1L, waking)
+                        : average + ((Math.min(waking, average * 4) - average) >> 3);
+            }
+        }
+        graph.work(batch, true);
+        // The coordinator's own share, counted out as a worker's is in Batch.run.
+        batch.outstanding.decrementAndGet();
+        await(batch);
+    }
+
+    /**
+     * Calls one more runner to {@code batch}, unless it already has
+     * {@code maxRunners} that have not left: a runner is queued and a parked
+     * worker woken for it. Only from inside the batch, before its last task
+     * finishes, so the coordinator cannot have stopped counting runners yet.
+     *
+     * @return false when the batch has all the runners it may
+     */
+    private boolean call(Batch batch, int maxRunners) {
+        for (int outstanding = batch.outstanding.get();; outstanding = batch.outstanding.get()) {
+            if (outstanding >= maxRunners) {
+                return false;
+            }
+            if (batch.outstanding.compareAndSet(outstanding, outstanding + 1)) {
+                break;
+            }
+        }
+        this.queue.add(batch);
+        for (TickContext.Worker worker : this.workers) {
+            if (worker.parked && worker.takeParked()) {
+                LockSupport.unpark(worker);
+                break;
+            }
+        }
+        // With nobody parked, a worker still looking for work finds it in the queue.
+        return true;
     }
 
     /**

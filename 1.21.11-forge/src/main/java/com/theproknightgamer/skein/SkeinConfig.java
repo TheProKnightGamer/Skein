@@ -107,6 +107,7 @@ public final class SkeinConfig {
     private static final ForgeConfigSpec.DoubleValue ENTITY_CLUSTER_REACH;
     private static final ForgeConfigSpec.IntValue ENTITY_CLUSTER_MIN;
     private static final ForgeConfigSpec.IntValue ENTITY_FINE_GRID_MIN;
+    private static final ForgeConfigSpec.BooleanValue ENTITY_ORDERED_CELLS;
     private static final ForgeConfigSpec.DoubleValue ENTITY_CLUSTER_ISOLATION;
     private static final ForgeConfigSpec.BooleanValue ENTITY_CLUSTER_EXACT_PROJECTILES;
     private static final ForgeConfigSpec.ConfigValue<List<? extends String>> ENTITY_CLUSTER_TYPES;
@@ -114,6 +115,7 @@ public final class SkeinConfig {
 
     private static final ForgeConfigSpec.BooleanValue RANDOM_TICKS_ENABLED;
     private static final ForgeConfigSpec.IntValue RANDOM_TICK_MIN_CHUNKS;
+    private static final ForgeConfigSpec.BooleanValue RANDOM_TICK_ORDERED_CELLS;
     private static final ForgeConfigSpec.BooleanValue PARALLEL_CHUNK_SCAN;
     private static final ForgeConfigSpec.BooleanValue SPAWNING_ENABLED;
     private static final ForgeConfigSpec.IntValue SPAWNING_MIN_CHUNKS;
@@ -292,6 +294,14 @@ public final class SkeinConfig {
                         "passes. The margin, and with it the guarantee that nothing in one cell reaches another",
                         "of its pass, is the same. 0 disables it.")
                 .defineInRange("fineGridMinEntities", 512, 0, 1000000);
+        ENTITY_ORDERED_CELLS = builder
+                .comment("Start each cell of entities as soon as the cells around it that ran before it have",
+                        "finished, instead of waiting for every cell of the pass before. A pass otherwise waits",
+                        "on its slowest cell with the rest of the pool idle. Two cells still never run at once",
+                        "unless they are as far apart as cells of one pass. What entities spawn, and their moves",
+                        "between sections, are applied when the last cell has finished rather than after each",
+                        "pass.")
+                .define("orderedCells", true);
         ENTITY_PIN_PLAYERS = builder
                 .comment("Tick players on the level-owning thread instead of in a cell.",
                         "A player tick reaches well past the player -- advancements, stats, the open",
@@ -401,6 +411,12 @@ public final class SkeinConfig {
                         "server the walk costs about as much as the random ticks it leads to. The chunks are",
                         "still visited on the level-owning thread, in vanilla's order.")
                 .define("parallelChunkScan", true);
+        RANDOM_TICK_ORDERED_CELLS = builder
+                .comment("Start each cell of chunks as soon as the cells around it that ran before it have",
+                        "finished, instead of waiting for every cell of the pass before; see entities.orderedCells.",
+                        "Block updates for clients and scheduled ticks are then applied when the last cell has",
+                        "finished rather than after each pass.")
+                .define("orderedCells", true);
         builder.pop();
 
         builder.comment("Natural mob spawning. Every tick the spawner tries a few random positions in each",
@@ -525,6 +541,8 @@ public final class SkeinConfig {
         /** The three-offset grid for crowded levels, or null where it would not be finer; see {@link Grid#fine}. */
         public static volatile Grid fineGrid = Grid.fine(grid);
         public static volatile int fineGridMinEntities = 512;
+        public static volatile boolean orderedCells = true;
+        public static volatile boolean orderedChunks = true;
         public static volatile int minEntities = 100;
         public static volatile int minRandomTickChunks = 16;
         public static volatile int minBlockEntities = 64;
@@ -699,6 +717,7 @@ public final class SkeinConfig {
         Live.grid = new Grid(Live.regionChunks * 16, Live.borderMargin);
         Live.fineGrid = Grid.fine(Live.grid);
         Live.fineGridMinEntities = ENTITY_FINE_GRID_MIN.get();
+        Live.orderedCells = ENTITY_ORDERED_CELLS.get();
         Live.adaptive = ADAPTIVE.get();
         Live.minEntities = ENTITY_MIN_COUNT.get();
         Live.clusterEntities = ENTITY_CLUSTER_ENABLED.get();
@@ -709,6 +728,7 @@ public final class SkeinConfig {
         Live.clusterIsolation = ENTITY_CLUSTER_ISOLATION.get();
         Live.exactProjectileIsolation = ENTITY_CLUSTER_EXACT_PROJECTILES.get();
         Live.minRandomTickChunks = RANDOM_TICK_MIN_CHUNKS.get();
+        Live.orderedChunks = RANDOM_TICK_ORDERED_CELLS.get();
         Live.parallelChunkScan = PARALLEL_CHUNK_SCAN.get() && allows(Hooks.Feature.CHUNK_SCAN);
         Live.lookupTicketsOnce = Hooks.allows(Hooks.Feature.LOOKUP_TICKETS);
         Live.spawning = SPAWNING_ENABLED.get() && allows(Hooks.Feature.SPAWNING);

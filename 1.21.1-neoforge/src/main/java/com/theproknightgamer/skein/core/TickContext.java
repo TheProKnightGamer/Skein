@@ -109,6 +109,8 @@ public final class TickContext {
         public long chunkHits;
         public long chunkMisses;
         public long chunkLockNanos;
+        /** This thread's own scratch object for Sable's collision code; see {@link SableCompat#ownScratch}. */
+        public Object sableScratch;
         /** Where this thread is collecting an entity's tracking packets; see {@link TrackingPass}. */
         public java.util.List<Object> trackedPackets;
         public final ArrayList<Object> trackedBuffer = new ArrayList<>();

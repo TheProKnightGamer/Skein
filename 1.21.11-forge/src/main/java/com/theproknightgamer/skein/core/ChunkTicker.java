@@ -94,7 +94,8 @@ public final class ChunkTicker {
         }
         Consumer<LevelChunk> action = chunk -> level.tickChunk(chunk, randomTickSpeed);
         if (all.size() < SkeinConfig.Live.minRandomTickChunks
-                || !ParallelPass.run(level, partition, action, TickMetrics.Phase.RANDOM_TICKS, "chunk")) {
+                || !ParallelPass.run(level, partition, action, TickMetrics.Phase.RANDOM_TICKS, "chunk",
+                        SkeinConfig.Live.orderedChunks)) {
             for (int i = 0; i < all.size(); i++) {
                 action.accept(all.get(i));
             }

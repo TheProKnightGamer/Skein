@@ -4,6 +4,7 @@ import com.theproknightgamer.skein.Skein;
 import com.theproknightgamer.skein.SkeinConfig;
 import com.theproknightgamer.skein.core.DimensionTicker;
 import com.theproknightgamer.skein.core.EntityTicker;
+import com.theproknightgamer.skein.core.ParallelPass;
 import com.theproknightgamer.skein.core.DeferredBuffer;
 import com.theproknightgamer.skein.core.SpeeDeeCompat;
 import com.theproknightgamer.skein.core.TickContext;
@@ -54,6 +55,7 @@ public final class SpeedeeVerification {
     private static long parallelTicks;
     private static int inTurnTicks;
     private static long fineGridBefore;
+    private static long orderedBefore;
     private static long gridTicks;
     private static long clusterTicks;
     private static boolean indexed;
@@ -317,6 +319,12 @@ public final class SpeedeeVerification {
         // And the entities on the three-offset grid eight ticks in sixteen.
         if (ticks == 0) fineGridBefore = EntityTicker.fineGridTicks();
         EntityTicker.forceFineGrid = (ticks & 8) != 0;
+        // And the cells with and without barriers between their passes, two ticks of each in turn.
+        if (ticks == 0) orderedBefore = ParallelPass.orderedRuns();
+        // The stress items' cells are too small to be ordered by themselves.
+        ParallelPass.alwaysOrder = true;
+        SkeinConfig.Live.orderedCells = (ticks & 2) == 0;
+        SkeinConfig.Live.orderedChunks = (ticks & 2) == 0;
         for (int i = 0; i < moving.size(); i++) {
             ItemEntity entity = moving.get(i);
             entity.setPos(stressX(i), stressY(i), 64);
@@ -354,6 +362,11 @@ public final class SpeedeeVerification {
         EntityTicker.forceFineGrid = false;
         long fineGrid = EntityTicker.fineGridTicks() - fineGridBefore;
         check(fineGrid >= 40, "entities were placed on the three-offset grid in " + fineGrid + " level ticks");
+        SkeinConfig.Live.orderedCells = true;
+        SkeinConfig.Live.orderedChunks = true;
+        ParallelPass.alwaysOrder = false;
+        long ordered = ParallelPass.orderedRuns() - orderedBefore;
+        check(ordered >= 20, "cells ran without barriers in " + ordered + " phases");
         for (int i = 0; i < moving.size(); i++) {
             ItemEntity entity = moving.get(i);
             check(!entity.isRemoved(), "stress entity disappeared");

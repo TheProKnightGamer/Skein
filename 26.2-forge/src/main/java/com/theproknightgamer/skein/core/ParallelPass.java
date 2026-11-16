@@ -25,6 +25,25 @@ import java.util.function.Consumer;
  * A pass may spawn entities, schedule ticks or move sections, and the next pass
  * has to see a registry that is whole rather than one that is halfway through
  * being updated.
+ *
+ * <h2>Without the barriers</h2>
+ *
+ * <p>A barrier makes every pass wait for its slowest cell, and a cell cannot be
+ * split: with a cell or two for each thread, the pool spends a third of an
+ * entity phase waiting. A phase that asks for it ({@code ordered}) is run as
+ * one batch instead, each cell starting once the cells of earlier passes that
+ * it could reach have finished ({@link Partition#order},
+ * {@link SkeinPool#invokeGraph}). Cells running at the same moment are as far
+ * apart as cells of one pass, and cells that could touch run in pass order, so
+ * the worlds a cell reads and writes are the ones it had. What it no longer has
+ * is the earlier passes' parked writes applied before it starts: they are all
+ * applied at the end, in the same pass and cell order. For entities that is
+ * what a pass already does to its own cells -- a mob spawned in one is not
+ * found by another until the barrier, a section transfer leaves the index one
+ * section stale, a removed entity is hidden from queries until its teardown --
+ * extended from the rest of the pass to the rest of the phase. The registry is
+ * read-only for the whole of it, where it used to be read-only one pass at a
+ * time.
  */
 public final class ParallelPass {
     private ParallelPass() {}
@@ -49,11 +68,30 @@ public final class ParallelPass {
                                   Consumer<T> action,
                                   TickMetrics.Phase phase,
                                   String what) {
+        return run(level, partition, action, phase, what, false);
+    }
+
+    /**
+     * @param ordered run the cells as one batch, each waiting only for the
+     *                cells it could reach, rather than pass by pass; see the
+     *                class comment
+     */
+    public static <T> boolean run(ServerLevel level,
+                                  Partition<T> partition,
+                                  Consumer<T> action,
+                                  TickMetrics.Phase phase,
+                                  String what,
+                                  boolean ordered) {
         SkeinPool pool = Skein.pool();
         if (pool == null) {
             return false;
         }
-        partition.fileWide();
+        // Only where a cell is worth a wake-up; see Partition#worthOrdering.
+        ordered = ordered && (alwaysOrder || partition.worthOrdering());
+        partition.fileWide(ordered ? Partition.orderedWideOffsets : 2);
+        if (ordered && runOrdered(pool, level, partition, action, phase, what)) {
+            return true;
+        }
         for (int pass = 0; pass < Partition.PASSES; pass++) {
             if (!worthAPass(partition.pass(pass),
                     pass >= Partition.WIDE_PASS ? MIN_WIDE_ITEMS_PER_PASS : MIN_ITEMS_PER_PASS)) {
@@ -94,6 +132,7 @@ public final class ParallelPass {
             }
         }
 
+        partition.timed();
         List<T> serial = partition.serial();
         for (int i = 0; i < serial.size(); i++) {
             action.accept(serial.get(i));
@@ -101,6 +140,82 @@ public final class ParallelPass {
 
         TickMetrics.recordPhase(phase, passes, cells, parallelCount, serial.size(), deferred);
         return true;
+    }
+
+    /**
+     * The whole partition as one batch; see the class comment.
+     *
+     * <p>No pass is folded into the serial tail for being small: a pass costs
+     * no barrier here, and a lone cell runs beside the cells of other passes it
+     * cannot reach.
+     *
+     * @return false, with nothing run, when there is no second cell to run
+     *         beside the first or too many to order
+     */
+    private static <T> boolean runOrdered(SkeinPool pool,
+                                          ServerLevel level,
+                                          Partition<T> partition,
+                                          Consumer<T> action,
+                                          TickMetrics.Phase phase,
+                                          String what) {
+        int cellCount = 0;
+        int passes = 0;
+        for (int pass = 0; pass < Partition.PASSES; pass++) {
+            int size = partition.pass(pass).size();
+            cellCount += size;
+            passes += size > 0 ? 1 : 0;
+        }
+        if (cellCount < MIN_CELLS_PER_PASS) {
+            return false;
+        }
+        int parallelCount = partition.sort();
+        SkeinPool.Graph graph = partition.graph();
+        if (parallelCount < MIN_ITEMS_PER_PASS || !partition.order(graph)) {
+            return false;
+        }
+        List<Partition.Cell<T>> cells = partition.ordered();
+        ORDERED_RUNS.increment();
+
+        AtomicReference<Throwable> fatal = new AtomicReference<>();
+        long wallStart = Util.getNanos();
+        pool.invokeGraph(graph, index -> {
+            // Under RETHROW the tick is lost at the first failure; what is left only has to finish.
+            if (fatal.get() == null) {
+                runCell(level, cells.get(index), action, phase, what, fatal);
+            }
+        });
+        TickMetrics.recordPhaseWall(phase, Util.getNanos() - wallStart);
+
+        int deferred = 0;
+        for (int i = 0; i < cells.size(); i++) {
+            deferred += cells.get(i).deferred().drain(level);
+        }
+
+        Throwable throwable = fatal.get();
+        if (throwable != null) {
+            partition.release();
+            throw new ReportedException(CrashReport.forThrowable(
+                    throwable, "Exception ticking " + what + " (Skein " + phase.label() + " phase)"));
+        }
+
+        partition.timed();
+        List<T> serial = partition.serial();
+        for (int i = 0; i < serial.size(); i++) {
+            action.accept(serial.get(i));
+        }
+
+        TickMetrics.recordPhase(phase, passes, cells.size(), parallelCount, serial.size(), deferred);
+        return true;
+    }
+
+    /** Tests: run an ordered phase without barriers whatever its cells take. */
+    public static volatile boolean alwaysOrder;
+
+    private static final java.util.concurrent.atomic.LongAdder ORDERED_RUNS = new java.util.concurrent.atomic.LongAdder();
+
+    /** Phases run without barriers between their passes, for the in-game suite. */
+    public static long orderedRuns() {
+        return ORDERED_RUNS.sum();
     }
 
     private static <T> boolean worthAPass(List<Partition.Cell<T>> cells, int minItems) {
@@ -159,7 +274,9 @@ public final class ParallelPass {
             TickContext.exit(previous);
             TickMetrics.recordChunkAccess(local.chunkHits - hits, local.chunkMisses - misses,
                     local.chunkLockNanos - lockNanos);
-            TickMetrics.recordPhaseWork(phase, Util.getNanos() - start);
+            long took = Util.getNanos() - start;
+            cell.nanos = took;
+            TickMetrics.recordPhaseWork(phase, took);
         }
     }
 }

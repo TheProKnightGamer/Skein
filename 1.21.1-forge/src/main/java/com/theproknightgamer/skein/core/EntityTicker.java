@@ -132,7 +132,8 @@ public final class EntityTicker {
                 FINE_GRID_TICKS.increment();
             }
             fileAll(level, partition, others, ranCluster ? List.of() : candidates);
-            if (!ParallelPass.run(level, partition, action, TickMetrics.Phase.ENTITIES, "entity")) {
+            if (!ParallelPass.run(level, partition, action, TickMetrics.Phase.ENTITIES, "entity",
+                    SkeinConfig.Live.orderedCells)) {
                 runSerially(partition.all(), action);
             } else {
                 judgeCrowding(partition, onFine);

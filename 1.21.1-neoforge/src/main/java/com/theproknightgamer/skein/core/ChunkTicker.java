@@ -66,6 +66,7 @@ public final class ChunkTicker {
     public static void begin(ServerLevel level) {
         ((SkeinLevel) level).skein$governor().begin(TickMetrics.Phase.RANDOM_TICKS, eligible(level));
         ((SkeinLevel) level).skein$chunkPartition().begin(SkeinConfig.Live.grid);
+        SableCompat.begin(level);
     }
 
     /** Files one chunk that vanilla was about to random-tick. */
@@ -73,6 +74,12 @@ public final class ChunkTicker {
         ChunkPos pos = chunk.getPos();
         double minX = pos.getMinBlockX();
         double minZ = pos.getMinBlockZ();
+        if (SableCompat.active() && (SableCompat.near(level, minX, minX + 16, minZ, minZ + 16, SkeinConfig.Live.borderMargin)
+                || SableCompat.inPlots(level, pos.x, pos.z))) {
+            // A Sable plot's chunk, or one a sub-level is over; see SableCompat.
+            ((SkeinLevel) level).skein$chunkPartition().pin(chunk);
+            return;
+        }
         ((SkeinLevel) level).skein$chunkPartition().place(chunk, minX, minX + 16, minZ, minZ + 16);
     }
 
@@ -93,7 +100,8 @@ public final class ChunkTicker {
         }
         Consumer<LevelChunk> action = chunk -> level.tickChunk(chunk, randomTickSpeed);
         if (all.size() < SkeinConfig.Live.minRandomTickChunks
-                || !ParallelPass.run(level, partition, action, TickMetrics.Phase.RANDOM_TICKS, "chunk")) {
+                || !ParallelPass.run(level, partition, action, TickMetrics.Phase.RANDOM_TICKS, "chunk",
+                        SkeinConfig.Live.orderedChunks)) {
             for (int i = 0; i < all.size(); i++) {
                 action.accept(all.get(i));
             }

@@ -74,6 +74,9 @@ public final class BlockEntityTicker {
     public static void begin(Level level) {
         ((SkeinLevel) level).skein$governor().begin(TickMetrics.Phase.BLOCK_ENTITIES, eligible(level));
         ((SkeinLevel) level).skein$blockEntityPartition().begin(SkeinConfig.Live.grid);
+        if (level instanceof ServerLevel serverLevel) {
+            SableCompat.begin(serverLevel);
+        }
     }
 
     /** Files one ticker that vanilla was about to run. */
@@ -84,7 +87,7 @@ public final class BlockEntityTicker {
             partition.file(ticker);
             return;
         }
-        if (isPinned(ticker)) {
+        if (isPinned(level, ticker)) {
             partition.pin(ticker);
             return;
         }
@@ -166,7 +169,7 @@ public final class BlockEntityTicker {
         if (groups.isEmpty()) {
             // Everything is one dense build: the grid, as before.
             split.release();
-            place(partition, new ArrayList<>(all));
+            place(level, partition, new ArrayList<>(all));
             return false;
         }
         if (groups.size() == 1 && dense == null) {
@@ -186,7 +189,7 @@ public final class BlockEntityTicker {
             List<TickingBlockEntity> items = groups.get(g).items();
             boolean pin = false;
             for (int i = 0; i < items.size() && !pin; i++) {
-                pin = isPinned(items.get(i));
+                pin = isPinned(level, items.get(i));
             }
             pinned[g] = pin || !LoadedAround.test(level, items, TickingBlockEntity::getPos, BlockEntityReach::of);
         }
@@ -238,7 +241,7 @@ public final class BlockEntityTicker {
         }
 
         if (rest != null) {
-            place(partition, rest);
+            place(level, partition, rest);
             if (!ParallelPass.run(level, partition, action, TickMetrics.Phase.BLOCK_ENTITIES, "block entity")) {
                 for (TickingBlockEntity ticker : rest) {
                     action.accept(ticker);
@@ -249,10 +252,10 @@ public final class BlockEntityTicker {
     }
 
     /** Refiles {@code tickers} into the grid, alone and in their order. */
-    private static void place(Partition<TickingBlockEntity> partition, List<TickingBlockEntity> tickers) {
+    private static void place(Level level, Partition<TickingBlockEntity> partition, List<TickingBlockEntity> tickers) {
         partition.begin(SkeinConfig.Live.grid);
         for (TickingBlockEntity ticker : tickers) {
-            if (isPinned(ticker)) {
+            if (isPinned(level, ticker)) {
                 partition.pin(ticker);
             } else {
                 BlockPos pos = ticker.getPos();
@@ -261,7 +264,11 @@ public final class BlockEntityTicker {
         }
     }
 
-    private static boolean isPinned(TickingBlockEntity ticker) {
+    private static boolean isPinned(Level level, TickingBlockEntity ticker) {
+        if (SableCompat.active() && SableCompat.pinsBlock(level, ticker.getPos(), BlockEntityReach.of(ticker))) {
+            // On a Sable sub-level or beside one; see SableCompat.
+            return true;
+        }
         Set<BlockEntityType<?>> blacklist = SkeinConfig.Live.blockEntityBlacklist;
         if (blacklist.isEmpty() && !Demotions.anyBlockEntities()) {
             return false;

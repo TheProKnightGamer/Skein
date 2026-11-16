@@ -84,6 +84,7 @@ public final class EntityTicker {
         Partition<Entity> partition = skeinLevel.skein$entityPartition();
         partition.begin(SkeinConfig.Live.grid);
         LoadedAround.begin(level);
+        SableCompat.begin(level);
 
         // Snapshotted before anything runs. Vanilla's EntityTickList refuses
         // re-entrant iteration and swaps its backing map when something is
@@ -132,7 +133,8 @@ public final class EntityTicker {
                 FINE_GRID_TICKS.increment();
             }
             fileAll(level, partition, others, ranCluster ? List.of() : candidates);
-            if (!ParallelPass.run(level, partition, action, TickMetrics.Phase.ENTITIES, "entity")) {
+            if (!ParallelPass.run(level, partition, action, TickMetrics.Phase.ENTITIES, "entity",
+                    SkeinConfig.Live.orderedCells)) {
                 runSerially(partition.all(), action);
             } else {
                 judgeCrowding(partition, onFine);
@@ -360,6 +362,21 @@ public final class EntityTicker {
                 && !allay.level().hasChunkAt(liked.get().pos());
     }
 
+    /**
+     * Whether a Sable sub-level is within this entity's reach, or the entity
+     * stands in Sable's plot space; see {@link SableCompat}.
+     */
+    private static boolean nearSubLevel(ServerLevel level, Entity entity) {
+        double x = entity.getX();
+        double z = entity.getZ();
+        if (SableCompat.anywhereNear(level, x, z)
+                && SableCompat.near(level, x, x, z, z, SkeinConfig.Live.borderMargin + reachBeyondMargin(entity))) {
+            return true;
+        }
+        return SableCompat.inPlots(level, net.minecraft.core.SectionPos.blockToSectionCoord(x),
+                net.minecraft.core.SectionPos.blockToSectionCoord(z));
+    }
+
     /** Entities that must never leave the level-owning thread. */
     private static boolean isPinned(Entity entity) {
         if (entity.isMultipartEntity() || entity.getVehicle() != null || !entity.getPassengers().isEmpty()) {
@@ -405,6 +422,11 @@ public final class EntityTicker {
             // need a chunk loaded, and only the level thread may do that. With
             // no margin configured, vanilla's own guarantee still holds: two
             // rings of loaded chunks around every entity-ticking one.
+            return true;
+        }
+        if (SableCompat.active() && entity.level() instanceof ServerLevel level && nearSubLevel(level, entity)) {
+            // Sable's collision, physics and plot bookkeeping are written for the
+            // level's own thread, and so is everything that can touch a sub-level.
             return true;
         }
         if (entity.level() instanceof ServerLevel level && !LoadedAround.test(level, entity)) {

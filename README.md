@@ -38,6 +38,23 @@ exactly where vanilla ends it. Players joining a server running Skein don't need
   short per-section list of the entities that can actually be collided with, and spreads a big push
   over the worker threads. The TNT still ends up exactly where vanilla puts it.
 
+## After 1.2.0 (in the source, not in a release yet)
+
+- **Cells no longer wait for their whole pass.** The entity and random-tick phases ran pass by pass,
+  and every pass waited for its slowest cell while the rest of the pool stood idle. A cell now
+  starts as soon as the cells around it that come before it have finished; two cells still never run
+  together unless they are as far apart as cells of one pass. Villagers and other wide mobs get
+  smaller cells with it. Against 1.2.0 on 1.21.1 NeoForge a crowded farm of 5,760 animals ticks 15%
+  faster, 1,440 penned animals 11% and a two-player survival server 5%; a server whose only work is
+  hoppers is unchanged.
+- **Sable** (NeoForge 1.21.1). Mobs beside a physics structure lost ticks ("refused to load chunk"
+  in the log) and mobs elsewhere could be collided with one. Sable's plot chunks are now read
+  through Sable, each worker has its own copy of Sable's collision scratch space, and whatever can
+  reach a structure ticks on its level's thread
+  ([report](1.21.1-neoforge/docs/sable-2026-11-13.md)).
+- New config keys `entities.orderedCells` and `randomTicks.orderedCells`, both on. Nothing else
+  changes in a config.
+
 ## What's new in 1.2.0
 
 - **Mob spawning on the worker threads.** The spawner's questions (the nearest player, the biome's
@@ -78,7 +95,7 @@ features, commands and config keys, so a server can change version or loader and
 New work lands in one folder first and is ported to the rest; as of 1.2.0 all eight carry the same
 work. Fixes for another mod apply where that mod exists for the version: Create on 1.20.1 and
 1.21.1 NeoForge, SuperChunk on 1.20.1, 1.21.1 NeoForge and 1.21.11 NeoForge, Alternate Current on
-NeoForge 1.21.1, 1.21.11 and 26.2.
+NeoForge 1.21.1, 1.21.11 and 26.2, Sable on NeoForge 1.21.1.
 
 | Folder | Minecraft | Loader | Java |
 |---|---|---|---|
@@ -100,7 +117,7 @@ Skein also runs in singleplayer, where the integrated server gets the same treat
 The same generated world on each version and loader, on a dedicated server with and without Skein
 (8 worker threads, nine connected players). Each cell is vanilla ms/tick &rarr; Skein ms/tick.
 
-| | 1440 mobs in pens | farmland at `randomTickSpeed 80` | everything at once, plus a busy Nether |
+| | 1440 entities in pens | farmland at `randomTickSpeed 80` | all at once, plus 480 entities in the Nether |
 |---|---|---|---|
 | 26.2 NeoForge | 12.1 &rarr; 5.8 (**2.1x**) | 6.5 &rarr; 2.4 (**2.7x**) | 27.8 &rarr; 8.3 (**3.4x**) |
 | 26.2 Forge | 12.4 &rarr; 6.3 (**2.0x**) | 6.7 &rarr; 2.4 (**2.8x**) | 28.0 &rarr; 8.4 (**3.4x**) |
@@ -123,13 +140,13 @@ scenario most; [results](bench/results/1.21.1-neoforge-graph-2026-11-07.md)):
 
 | | vanilla | 1.1.0 | 1.2.0 | 1.2.0 vs vanilla | 1.2.0 vs 1.1.0 |
 |---|---|---|---|---|---|
-| 5,760 penned animals, a farm, hopper rings and a busy Nether | 82.8 | 28.6 | 26.4 | **3.1x** | -6% |
-| 1,440 penned animals, a farm, hopper rings and a busy Nether | 32.1 | 12.0 | 10.4 | **3.1x** | -13% |
-| 1,440 animals and villagers in 144 pens | 19.2 | 8.3 | 7.6 | **2.5x** | -8% |
-| farmland at `randomTickSpeed 80` | 10.2 | 4.5 | 3.8 | **2.7x** | -16% |
-| 576 hoppers moving 9,216 items | 3.6 | 2.8 | 2.4 | **1.5x** | -14% |
-| nine players spread over generated terrain, spawning on | 30.6 | 18.7 | 13.4 | **2.3x** | -32% |
-| two players on generated terrain, spawning on | 8.6 | 6.2 | 5.1 | **1.7x** | -16% |
+| Several tests at once: 1,440 entities in pens, 576 hoppers, farmland, 480 entities in the Nether | 32.1 | 12.0 | 10.4 | **3.1x** | -13% |
+| Crowded farm: Several tests at once, with 5,760 entities in the pens | 82.8 | 28.6 | 26.4 | **3.1x** | -6% |
+| Entities: 1,440 entities in 144 pens | 19.2 | 8.3 | 7.6 | **2.5x** | -8% |
+| Random ticks: 512×512 farmland at `randomTickSpeed 80` | 10.2 | 4.5 | 3.8 | **2.7x** | -16% |
+| Hoppers: 576 hoppers moving 9,216 items | 3.6 | 2.8 | 2.4 | **1.5x** | -14% |
+| Mob spawning: vanilla natural spawning, 9 players | 30.6 | 18.7 | 13.4 | **2.3x** | -32% |
+| Small survival server: vanilla natural spawning, 2 players | 8.6 | 6.2 | 5.1 | **1.7x** | -16% |
 
 **Small and shared hosts.** On a machine with other work to run, waking the worker threads had
 cost the server thread up to two or three milliseconds a batch. The server thread now stops waking
@@ -152,6 +169,34 @@ passes of quarter-size cells instead of four, with the same safety margin betwee
 pass: 7.5% shorter ticks for 3% less CPU. A level whose mobs are spread around scattered players has
 cells to spare and keeps the four passes
 ([report](1.21.1-neoforge/docs/fine-grid-2026-11-05.md)).
+
+**Passes that don't wait** (after 1.2.0). A debug build that recorded which thread ran each cell
+showed where a crowded level's time still went: not to a slow thread (over 200 ticks every thread
+ran within 5% of the others) and not to how the pool handed cells out, but to the barrier after
+every pass. In any one pass some thread is 1.3 to 1.6 times slower than the rest, whichever one the
+machine has just moved to a shared core, and with a cell or two for each thread the whole pass
+waited for it: the passes of an entity phase took 20.5 ms where their work shared evenly was 11.5.
+The phase is now one batch in which a cell waits only for the cells of earlier passes it could
+reach. Against 1.2.0, in back-to-back pairs of runs on a machine with other work; the tick and the
+CPU are the median over a scenario's pairs
+([results](bench/results/1.21.1-neoforge-ab-2026-11-13-ordered-cells.md)):
+
+| | 1.2.0 ms/tick | tick | CPU per tick | pairs |
+|---|---|---|---|---|
+| Crowded farm: 5,760 entities in pens, 576 hoppers, farmland, 480 entities in the Nether | 24.8 | **-15%** | +1% | 4 |
+| Several tests at once: the same with 1,440 entities in the pens | 10.5 | **-14%** | -5% | 4 |
+| Entities: 1,440 entities in 144 pens | 7.2 | **-11%** | +1% | 4 |
+| Mob spawning: vanilla natural spawning, 9 players | 12.1 | **-3%** | +1% | 4 |
+| Small survival server: vanilla natural spawning, 2 players | 4.8 | **-5%** | +4% | 6 |
+| Random ticks: 512×512 farmland at `randomTickSpeed 80` | 3.8 | **-10%** | -5% | 6 |
+| Hoppers: 576 hoppers moving 9,216 items | 2.4 | **0%** | +4% | 4 |
+| Quiet server: 9 players, each with a small pen, three hopper rings and a patch of farmland | 2.8 | **-11%** | +2% | 4 |
+
+The entity phase alone is 15 to 23% shorter on the penned scenarios and 11 to 14% on the survival
+server. A phase runs this way only while its cells average 50 microseconds or more: every cell that
+becomes ready may wake a worker, which is more than a cell of chunks random-ticking at the default
+speed is worth, so those keep their passes and a server of hoppers alone ticks as it did
+([report](1.21.1-neoforge/docs/ordered-cells-2026-11-13.md)).
 
 **TNT cannons** (Orbital Skybender, 26.2 NeoForge, a 30,660-TNT payload): release 1.0.1 averaged
 288 ms/tick with 1.5-second spikes and built only 38% of the payload in nine minutes; with 1.1.0's
@@ -197,8 +242,9 @@ fixes for specific mods load only when that mod is installed. Tested with:
   own config mechanism, and takes over what they did where it matters (entity collision lookups).
 - **Create** (kinetic networks, belts, deployers, brass tunnels, redstone links, logistics),
   **Neruina**, **Cupboard**, **Ritchie's Projectile Library**, **Iron's Spellbooks**, **SuperChunk**,
-  **SpeeDeeEntity**, **Carpet** and **WorldEdit**, and **Alternate Current** on NeoForge 1.21.1,
-  1.21.11 and 26.2.
+  **SpeeDeeEntity**, **Carpet** and **WorldEdit**, **Alternate Current** on NeoForge 1.21.1,
+  1.21.11 and 26.2, and **Sable** (the physics behind Create Aeronautics) on NeoForge 1.21.1, where
+  whatever can reach a physics structure ticks on its level's thread.
 - **Optimisation mods**: ModernFix, FerriteCore, C2ME, ScalableLux, Noisium, Clumps, FastSuite,
   FastFurnace, FastWorkbench, AI Improvements, Let Me Despawn, Get It Together, Drops!,
   Staaaaaaaaaaaack, Async Locator, Fast Async World Save, Better Chunk Loading, Smooth Chunk, Chunk

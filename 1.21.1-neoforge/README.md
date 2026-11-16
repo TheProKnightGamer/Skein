@@ -94,8 +94,10 @@ only the nine players were serial, and out of 1152 randomly-ticked chunks and
 The safety argument is unchanged and is still the only one: two things running at
 the same time are in different cells of the *same* grid, each at least `margin`
 inside its own cell, so they are at least `2 x margin` apart and neither can
-reach what the other is writing. Work in different passes is separated by a
-barrier rather than by distance.
+reach what the other is writing. Work in different passes is separated by
+order rather than by distance: by a barrier between the passes, or, for entities
+and random ticks, cell by cell (see "Cells that don't wait for the whole pass"
+below).
 
 Not everything being split is a point. An entity is; a chunk being random-ticked
 is a 16-block span, and has to be interior along its whole width or a block
@@ -125,6 +127,27 @@ spread-out players to 2.7, and nine passes made that level 3% slower, so it keep
 four. Mobs too wide for the finer grid keep the wide grid's four passes. On the
 bench's most crowded level, 5,760 penned animals, the tick fell 7.5% for 3% less
 CPU ([report](docs/fine-grid-2026-11-05.md)).
+
+**Cells that don't wait for the whole pass.** A barrier after every pass makes the
+pass as long as its slowest cell, and a cell cannot be split: with a cell or two
+for each thread, a third of an entity phase went to threads waiting for the next
+pass. So the entity and random-tick phases run as one batch. Two cells of
+different passes whose interiors are two margins apart cannot reach each other,
+by the argument that makes a pass safe, and may run at the same time; two that
+are closer run in pass order. A cell therefore starts as soon as the cells of
+earlier passes around it have finished, a slow cell holds back its neighbours
+and nobody else, and no two cells ever run together that are closer than cells
+of one pass. What the cells parked -- spawned entities, moves between sections,
+client block updates, scheduled ticks -- is applied when the last cell has
+finished, in the same pass and cell order, instead of after each pass. With no
+barrier a pass costs nothing, so villagers and other wide mobs get nine passes
+of small cells instead of four of large ones, and a pass too small to be worth a
+barrier no longer falls back to the level thread. A phase runs this way only
+while its cells average 50 microseconds or more: each cell that becomes ready
+may wake a worker, which is nothing beside a cell of mobs and more than a cell
+of chunks random-ticking at the default speed, so those keep their passes.
+`entities.orderedCells` and `randomTicks.orderedCells` turn it off
+([report](docs/ordered-cells-2026-11-13.md)).
 
 ### Scheduled ticks
 
@@ -619,6 +642,19 @@ that and a reading of the mods' code turned up, and what Skein does about it:
   its own handler for each level, built by Alternate Current's own constructor
   before levels tick and sharing the level handler's config. Tested with 100
   detector-wire-lamp circuits through six day/night flips, matching vanilla.
+- **Sable** (physics structures; Create Aeronautics) keeps each structure's
+  blocks in a plot of chunks twenty million blocks out, answers for those
+  chunks itself, and is written for one thread a level: every entity move runs
+  through a collision scratch object the level owns, and a block change on a
+  plot reaches its physics engine. A worker was refused the plot chunks, so
+  mobs beside a structure lost ticks, and two cells tore the scratch object.
+  Plot chunks are now read through Sable, each worker has a scratch object of
+  its own, and whatever can reach a structure -- an entity with one within its
+  reach, a block entity, scheduled tick or random-ticked chunk beside one,
+  anything in plot space -- ticks on the level's thread; the rest of the level
+  runs in cells. Tested with 1.2.2: three platforms with mobs on them and 480
+  mobs further off, no tick refused, the far ones all in cells
+  ([report](docs/sable-2026-11-13.md)).
 - **C2ME** (tested with 0.4.0-alpha.0.106 on NeoForge 1.21.1, at its defaults
   and with `midTickChunkTasksInterval = -1`). Its thread checks pass on Skein's
   workers (see above), so no C2ME setting needs changing for dimension
@@ -1182,6 +1218,7 @@ entirely in the loop. `entities.threadedEntityTracking` turns it off.
 [entities]
     enabled = true
     fineGridMinEntities = 512        # from this many entities in a crowded level, nine passes of smaller cells
+    orderedCells = true              # start a cell when the cells around it are done, not when its whole pass is
     threadedProjectileQueries = true # ordered target lists for threaded vanilla snowballs/eggs
     parallelExplosionRays = true     # cast an explosion's rays and exposure checks on the pool
     threadedEntityTracking = true    # work out tracked entities' packets on the pool
@@ -1254,6 +1291,7 @@ See the SpeeDeeEntity entry under Known limits.
 [randomTicks]
     enabled = true
     minChunks = 16
+    orderedCells = true        # as entities.orderedCells, for cells of chunks (large ones: a high randomTickSpeed)
     parallelChunkScan = true   # the chunk tick's walks over every holder, and the save sweep's, on the pool
 
 [spawning]                     # the spawner's questions on the pool; caps and spawns in vanilla's order
@@ -1518,6 +1556,11 @@ Adding work to the same box adds no cells. A level with
 `entities.fineGridMinEntities` entities to place, crowded into a cell or two per
 thread, gets about twice as many, of a quarter the area, from the nine-grid split
 above.
+
+Since cells stopped waiting for their whole pass (above), a pass is no longer a
+unit of time: what runs at once is every cell whose neighbours from earlier
+passes are done, usually cells of two or three passes together, and a thread
+that finishes early has something to take.
 
 The pathological case is worth knowing precisely, so: primed TNT, summoned from
 a datapack function so the whole batch detonates on one tick, on a stone

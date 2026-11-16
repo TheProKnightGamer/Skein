@@ -16,8 +16,16 @@ import com.theproknightgamer.skein.Skein;
  * refusal through as what it is.
  */
 public final class SkeinRefusal extends IllegalStateException {
+    private static final java.util.concurrent.atomic.LongAdder REFUSED = new java.util.concurrent.atomic.LongAdder();
+
+    /** Refusals made since the JVM started, for tests. */
+    public static long count() {
+        return REFUSED.sum();
+    }
+
     public SkeinRefusal(String message) {
         super(message);
+        REFUSED.increment();
     }
 
     /** Whether {@code thrown}, or anything it was wrapped in on the way up, is a refusal. */

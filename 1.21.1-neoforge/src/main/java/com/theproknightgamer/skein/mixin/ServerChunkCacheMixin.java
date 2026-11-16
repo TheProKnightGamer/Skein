@@ -11,6 +11,7 @@ import com.theproknightgamer.skein.core.DeferredWork;
 import com.theproknightgamer.skein.core.DimensionTicker;
 import com.theproknightgamer.skein.core.HookFor;
 import com.theproknightgamer.skein.core.LookupTickets;
+import com.theproknightgamer.skein.core.SableCompat;
 import com.theproknightgamer.skein.core.Hooks;
 import com.theproknightgamer.skein.core.SkeinChunkSource;
 import com.theproknightgamer.skein.core.SkeinLevel;
@@ -101,6 +102,12 @@ public abstract class ServerChunkCacheMixin implements SkeinChunkSource {
     @Shadow @Final private DistanceManager distanceManager;
 
     @Shadow @Final private long[] lastChunkPos;
+
+    @Shadow
+    private CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureMainThread(int x, int z, ChunkStatus status,
+                                                                                boolean load) {
+        throw new AssertionError();
+    }
 
     /**
      * Four slots that can never match, handed to {@code getChunkNow}'s lookup
@@ -264,6 +271,24 @@ public abstract class ServerChunkCacheMixin implements SkeinChunkSource {
                     local.chunkMisses--;
                     return published;
                 }
+            }
+        }
+
+        // Sable's plot chunks are not published at a status; it answers for them
+        // itself at the head of vanilla's own lookup, complete and with no load
+        // behind it: the plot's chunk, or an empty one. See SableCompat.
+        if (SableCompat.inPlots(this.level, x, z)) {
+            CompletableFuture<ChunkResult<ChunkAccess>> answered = this.getChunkFutureMainThread(x, z, status, load);
+            if (answered.isDone()) {
+                ChunkAccess plot = answered.join().orElse(null);
+                if (plot instanceof LevelChunk && !(plot instanceof net.minecraft.world.level.chunk.EmptyLevelChunk)) {
+                    // Sable marks the chunk map modified when a plot gains or loses a
+                    // chunk, which clears the caches of this generation.
+                    slots.put(this, generation, position, status, plot);
+                }
+                local.chunkHits++;
+                local.chunkMisses--;
+                return plot;
             }
         }
 
@@ -436,6 +461,10 @@ public abstract class ServerChunkCacheMixin implements SkeinChunkSource {
                 }
                 return CompletableFuture.completedFuture(ChunkResult.of(published));
             }
+        }
+        if (SableCompat.inPlots(this.level, x, z)) {
+            // Sable's own chunks, answered complete; see skein$fetchUncached.
+            return this.getChunkFutureMainThread(x, z, status, load);
         }
         skein$warnRefused(x, z, status, load);
         return CompletableFuture.completedFuture(ChunkResult.error("Skein: a parallel tick may not load chunks"));
