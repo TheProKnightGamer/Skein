@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Multithreaded server ticking for Minecraft</b><br>
-  Version 1.2.0 &middot; Forge and NeoForge &middot; 1.20.1, 1.21.1, 1.21.11 and 26.2 &middot; server-side only &middot; all rights reserved
+  Version 1.2.0 &middot; Forge and NeoForge &middot; 1.20.1, 1.21.1, 1.21.11, 26.2 and 26.3 &middot; server-side only &middot; all rights reserved
 </p>
 
 ---
@@ -52,6 +52,11 @@ exactly where vanilla ends it. Players joining a server running Skein don't need
   through Sable, each worker has its own copy of Sable's collision scratch space, and whatever can
   reach a structure ticks on its level's thread
   ([report](1.21.1-neoforge/docs/sable-2026-11-13.md)).
+- **Minecraft 26.3**, on NeoForge and Forge ([report](26.3-neoforge/docs/port-26.3-2026-12-08.md)).
+- **Mob spawning beside mods that swap the level's random.** In a large 1.20.1 pack, a mod handed
+  threads other than the server thread their own random, Skein's spawn planner threw on it, and the
+  overworld fell back to serial ticking for the session
+  ([issue #2](https://github.com/TheProKnightGamer/Skein/issues/2)). Fixed in every version.
 - New config keys `entities.orderedCells` and `randomTicks.orderedCells`, both on. Nothing else
   changes in a config.
 
@@ -92,13 +97,16 @@ the old default. Set it to `true` to run redstone in parallel.
 
 Each folder is a complete project for one Minecraft version and loader. They share the same
 features, commands and config keys, so a server can change version or loader and keep its config.
-New work lands in one folder first and is ported to the rest; as of 1.2.0 all eight carry the same
-work. Fixes for another mod apply where that mod exists for the version: Create on 1.20.1 and
+New work lands in one folder first and is ported to the rest; as of 1.2.0 all eight then carried the
+same work. The two 26.3 folders came after 1.2.0, ported from 26.2 with everything since
+([report](26.3-neoforge/docs/port-26.3-2026-12-08.md)). Fixes for another mod apply where that mod exists for the version: Create on 1.20.1 and
 1.21.1 NeoForge, SuperChunk on 1.20.1, 1.21.1 NeoForge and 1.21.11 NeoForge, Alternate Current on
 NeoForge 1.21.1, 1.21.11 and 26.2, Sable on NeoForge 1.21.1.
 
 | Folder | Minecraft | Loader | Java |
 |---|---|---|---|
+| [`26.3-neoforge`](26.3-neoforge) | 26.3 | NeoForge 26.3.0+ | 25 |
+| [`26.3-forge`](26.3-forge) | 26.3 | Forge 66+ | 25 |
 | [`26.2-neoforge`](26.2-neoforge) | 26.2 | NeoForge 26.2.0+ | 25 |
 | [`26.2-forge`](26.2-forge) | 26.2 | Forge 65+ | 25 |
 | [`1.21.11-neoforge`](1.21.11-neoforge) | 1.21.11 | NeoForge 21.11+ | 21 |
@@ -319,7 +327,7 @@ cd 1.21.1-neoforge
 ./gradlew runServer    # a dedicated development server in run/
 ```
 
-Java 21 for 1.21.x, Java 25 for 26.2 and Java 17 for 1.20.1. On 1.20.1, build with
+Java 21 for 1.21.x, Java 25 for 26.x and Java 17 for 1.20.1. On 1.20.1, build with
 `--no-build-cache`: a cached build can ship without its mixin refmap.
 
 Each folder's `README.md` is the full technical reference for that build (how the split works, the
@@ -333,6 +341,12 @@ each version, connects nine headless players, builds the same scenarios with van
 compares vanilla against Skein, or one Skein build against another. [`bench/packs/`](bench/packs)
 runs a CurseForge modpack with and without Skein and compares the error logs. See
 [`bench/README.md`](bench/README.md).
+
+## Contributors
+
+Thanks to everyone who has sent a fix or a bug report. [CONTRIBUTIONS.md](CONTRIBUTIONS.md) lists
+each one and what came of it, and every fix there is checked for in every version folder before
+a release.
 
 ## License
 
