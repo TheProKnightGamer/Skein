@@ -309,7 +309,10 @@ public final class NaturalSpawns {
                 parked[index] = buffer;
                 TickContext.State previous = TickContext.enter(level, true, buffer);
                 try {
-                    RandomSource random = ((SkeinRandom) level.getRandom()).current();
+                    // This thread's own source, as SkeinRandom would hand it out. Not read
+                    // through level.getRandom(): a mod that hands other threads their own
+                    // random there returns something that is not ours (issue #2).
+                    RandomSource random = TickContext.random();
                     StructureManager structures = level.structureManager();
                     ChunkGenerator generator = level.getChunkSource().getGenerator();
                     BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
